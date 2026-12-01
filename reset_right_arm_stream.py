@@ -9,16 +9,12 @@ import time
 
 import rclpy
 from rclpy.node import Node
-from sensor_msgs.msg import JointState
-from xoip_ros2.msg import JointStreamCommand
+from xoip_ros2.msg import JointStreamCommand, RobotStateCollection
 
 
 COMMAND_TOPIC = '/xoip/robot/joint_stream_cmd'
-JOINT_STATE_TOPIC = '/joint_states'
+JOINT_STATE_TOPIC = '/joint_states_collection'
 ROBOT_ID = 1
-# SDK 汇总名；Thor 聚合 /joint_states 常用 URDF 名。两种都认。
-RIGHT_JOINT_NAMES_SDK = [f'joint_{index}' for index in range(22, 29)]
-RIGHT_JOINT_NAMES_URDF = [f'RightArm_Z_Joint{i}' for i in range(1, 8)]
 MAX_STEP_DEG = 0.1
 FINAL_HOLD_SEC = 0.2
 
@@ -33,7 +29,7 @@ RIGHT_TARGET_JOINTS_DEG = [-30.0, -39.38, 5.0, -52.30, 5.0, 0.0, 0.0]
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description='读取 /joint_states 的右臂当前位置并平滑插值到目标位置。'
+        description='读取 /joint_states_collection 的右臂当前位置并平滑插值到目标位置。'
     )
     parser.add_argument(
         '--execute', action='store_true',
@@ -42,7 +38,7 @@ def parse_args():
     parser.add_argument('--rate', type=float, default=250.0, help='发布频率，默认 250 Hz。')
     parser.add_argument(
         '--state-timeout', type=float, default=5.0,
-        help='等待 /joint_states 的超时时间，默认 5 秒。',
+        help='等待 /joint_states_collection 的超时时间，默认 5 秒。',
     )
     return parser.parse_args()
 
@@ -59,24 +55,19 @@ def validate_args(args):
 
 
 def extract_right_arm_degrees(msg):
-    positions_by_name = dict(zip(msg.name, msg.position))
-    used = None
-    for names in (RIGHT_JOINT_NAMES_URDF, RIGHT_JOINT_NAMES_SDK):
-        if all(name in positions_by_name for name in names):
-            used = names
-            break
-    if used is None:
-        raise ValueError(
-            '/joint_states 缺少右臂关节。需要 RightArm_Z_Joint1..7 或 joint_22..28，'
-            f'实际 name={list(msg.name)[:20]}...'
-        )
-
-    # 汇总 /joint_states 按 ROS 约定使用弧度；joint_stream_cmd 使用度。
-    radians = [float(positions_by_name[name]) for name in used]
-    if not all(math.isfinite(value) for value in radians):
-        raise ValueError('/joint_states 中包含非有限关节值。')
-    print(f'右臂关节名: {used[0]} .. {used[-1]}')
-    return [math.degrees(value) for value in radians]
+    # robot_id 1 的 joint_position 已是度，顺序 J1..J7。
+    for robot in msg.robots:
+        if int(robot.robot_id) != ROBOT_ID:
+            continue
+        if len(robot.joint_position) < 7:
+            raise ValueError(
+                f'/joint_states_collection robot_id=1 关节数 {len(robot.joint_position)} < 7'
+            )
+        degrees = [float(value) for value in robot.joint_position[:7]]
+        if not all(math.isfinite(value) for value in degrees):
+            raise ValueError('/joint_states_collection 右臂含非有限关节值。')
+        return degrees
+    raise ValueError('/joint_states_collection 没有 robot_id=1')
 
 
 def build_trajectory(current_deg, target_deg):
@@ -144,7 +135,7 @@ def main():
         node.latest_joint_state_time = time.monotonic()
 
     node.joint_state_subscription = node.create_subscription(
-        JointState, JOINT_STATE_TOPIC, joint_state_callback, 1
+        RobotStateCollection, JOINT_STATE_TOPIC, joint_state_callback, 1
     )
     publisher = node.create_publisher(JointStreamCommand, COMMAND_TOPIC, 10)
 

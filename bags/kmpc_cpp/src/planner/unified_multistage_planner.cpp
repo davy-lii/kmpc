@@ -7,6 +7,7 @@
 
 #include "kmpc/unified_multistage_planner.hpp"
 
+#include "kmpc/segmented_plan.hpp"
 #include "kmpc/tracker_math.hpp"
 #include "kmpc/trajectory_cost.hpp"
 
@@ -51,6 +52,57 @@ void fill_direction_diagnostics(const JointCurve& curve,
   std::snprintf(check->reason, sizeof(check->reason), "v2_no_sign_hard_gate");
 }
 
+void fill_unified_from_plan(const UnifiedPlanRequest& req, const Kinematics& kin,
+                            const FastPlanResult& planned, UnifiedPlanResult* out) {
+  out->ok = planned.ok;
+  out->reason = planned.ok ? "unified_multistage_v2" : planned.reason;
+  out->report = planned.report;
+  out->iterations = planned.iterations;
+  out->optimize_ms = planned.optimize_ms;
+  out->certify_ms = planned.certify_ms;
+  out->tcp_worst_m = planned.tcp_worst_m;
+  out->min_hard_margin_rad = planned.min_hard_margin_rad;
+  out->path_id = planned.package.path_id;
+  if (planned.ok) {
+    out->package = planned.package;
+    out->has_package = true;
+  }
+  if (!planned.ok) {
+    return;
+  }
+  const JointCurve& samples = planned.package.samples;
+  if (req.has_next && !planned.package.stage_boundaries.empty()) {
+    const std::size_t b = std::min(
+        planned.package.stage_boundaries.front().sample_index,
+        samples.size() - 1);
+    out->segment.assign(samples.begin(), samples.begin() + b + 1);
+    out->successor.assign(samples.begin() + b, samples.end());
+    out->has_successor = out->successor.size() >= 2;
+  } else {
+    out->segment = samples;
+    out->has_successor = false;
+  }
+  fill_direction_diagnostics(out->segment, &out->contract, &out->direction);
+  if (out->has_successor) {
+    fill_direction_diagnostics(out->successor, &out->successor_contract,
+                               &out->successor_direction);
+  }
+  if (out->segment.size() >= 2) {
+    const Vec18& qN = out->segment.back();
+    const double z0 = kin.fk(out->segment.front(), "Body_Link")(2, 3);
+    const double z1 = kin.fk(qN, "Body_Link")(2, 3);
+    out->body_drop_m = z0 - z1;
+    const Vec3 p0 = kin.fk_pos(req.q0, req.frame);
+    const int arm = req.left ? kSliceLeft.begin : kSliceRight.begin;
+    Vec18 qw = req.q0;
+    qw.head<kNWaist>() = qN.head<kNWaist>();
+    Vec18 qa = req.q0;
+    qa.segment<kNArm>(arm) = qN.segment<kNArm>(arm);
+    out->waist_tcp_m = (kin.fk_pos(qw, req.frame) - p0).norm();
+    out->arm_tcp_m = (kin.fk_pos(qa, req.frame) - p0).norm();
+  }
+}
+
 }  // namespace
 
 UnifiedPlanResult plan_unified_multistage(
@@ -89,10 +141,16 @@ UnifiedPlanResult plan_unified_multistage(
     }
   }
 
+  if (req.waist_locked) {
+    out.reason = "waist_locked_incompatible";
+    out.report = precheck_report("waist_locked_incompatible", nstage);
+    return out;
+  }
+
   MotionTask task;
   task.q = req.q0;
   task.left = req.left;
-  task.waist_locked = req.waist_locked;
+  task.waist_locked = false;
   task.frame = req.frame;
   task.stages.resize(nstage);
   TaskStage& s0 = task.stages[0];
@@ -117,78 +175,44 @@ UnifiedPlanResult plan_unified_multistage(
     s1.stage_id = 1;
   }
 
+  const TrajectoryCostWeights weights = default_cost_weights(req.dq_max);
   RobotState state;
   state.q = req.q0;
   state.dq = Vec18::Zero();
   state.dq_known = false;
   state.fresh = true;
 
-  const TrajectoryCostWeights weights = default_cost_weights(req.dq_max);
-  const FastPlanResult planned = solve_to_verified_package(
-      kin, guards, task, req.policy, weights);
-
-  out.ok = planned.ok;
-  out.reason = planned.ok ? "unified_multistage_v2" : planned.reason;
-  out.report = planned.report;
-  out.iterations = planned.iterations;
-  out.optimize_ms = planned.optimize_ms;
-  out.certify_ms = planned.certify_ms;
-  out.tcp_worst_m = planned.tcp_worst_m;
-  out.min_hard_margin_rad = planned.min_hard_margin_rad;
-  out.path_id = planned.package.path_id;
-  if (planned.ok) {
-    out.package = planned.package;
-    out.has_package = true;
+  const FastPlanResult planned = req.has_next
+                                     ? plan_two_stage_prep_lin(
+                                           kin, guards, task, state, req.policy,
+                                           weights, kPlannerBudgetMs)
+                                     : solve_to_verified_package(
+                                           kin, guards, task, req.policy,
+                                           weights, kPlannerBudgetMs);
+  if (!planned.ok) {
+    out.reason = planned.reason;
+    out.report = planned.report.empty()
+                     ? precheck_report(planned.reason.c_str(), nstage)
+                     : planned.report;
+    return out;
   }
 
-  if (planned.ok) {
-    const JointCurve& samples = planned.package.samples;
-    if (req.has_next && !planned.package.stage_boundaries.empty()) {
-      const std::size_t b = std::min(
-          planned.package.stage_boundaries.front().sample_index,
-          samples.size() - 1);
-      out.segment.assign(samples.begin(), samples.begin() + b + 1);
-      out.successor.assign(samples.begin() + b, samples.end());
-      out.has_successor = out.successor.size() >= 2;
-    } else {
-      out.segment = samples;
-      out.has_successor = false;
-    }
-    fill_direction_diagnostics(out.segment, &out.contract, &out.direction);
-    if (out.has_successor) {
-      fill_direction_diagnostics(out.successor, &out.successor_contract,
-                                 &out.successor_direction);
-    }
-  }
-
-  // Body metrics kept from the v1 report contract.
-  if (out.segment.size() >= 2) {
-    const Vec18& qN = out.segment.back();
-    const double z0 = kin.fk(out.segment.front(), "Body_Link")(2, 3);
-    const double z1 = kin.fk(qN, "Body_Link")(2, 3);
-    out.body_drop_m = z0 - z1;
-    const int arm = req.left ? kSliceLeft.begin : kSliceRight.begin;
-    Vec18 qw = req.q0;
-    qw.head<kNWaist>() = qN.head<kNWaist>();
-    Vec18 qa = req.q0;
-    qa.segment<kNArm>(arm) = qN.segment<kNArm>(arm);
-    out.waist_tcp_m = (kin.fk_pos(qw, req.frame) - p0).norm();
-    out.arm_tcp_m = (kin.fk_pos(qa, req.frame) - p0).norm();
-  }
+  fill_unified_from_plan(req, kin, planned, &out);
   return out;
 }
 
 FastPlanResult solve_to_verified_package(
     const Kinematics& kin, const WholeBodyGuards& guards,
     const MotionTask& task, const MotionConstraintPolicy& policy,
-    const TrajectoryCostWeights& weights) {
+    const TrajectoryCostWeights& weights, double deadline_ms,
+    const CollisionSpec* collision) {
   RobotState state;
   state.q = task.q;
   state.dq = task.dq;
   state.dq_known = task.dq_known;
   state.fresh = true;
-  const FastTrajectoryOptimizer optimizer(kin, &guards);
-  return optimizer.plan(task, state, policy, weights, 0.0);
+  const FastTrajectoryOptimizer optimizer(kin, &guards, collision);
+  return optimizer.plan_monolithic(task, state, policy, weights, deadline_ms);
 }
 
 bool recertify_anchored_start(

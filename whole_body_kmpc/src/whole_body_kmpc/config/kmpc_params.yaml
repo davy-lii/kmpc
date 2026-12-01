@@ -120,7 +120,7 @@ kmpc_node:
     # Strict waist J1/J2/J3 + pitch-sum direction contract：仅 legacy 链生效。
     # v2 生产链改用 SafetySupervisor，不走 direction_envelope_accept。
     line_direction_strict_enable: true
-    joint_states_topic: /joint_states
+    joint_states_topic: /joint_states_collection
     enable_topic: /kmpc/enable
     mode_topic: /kmpc/mode
     q_target_topic: /kmpc/q_target

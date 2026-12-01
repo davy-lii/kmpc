@@ -17,6 +17,11 @@ node_process=subprocess.Popen([str(build/'kmpc_node'),'--ros-args','-p','auto_en
 rclpy.init();node=Node('offline_robot_feedback')
 q=list(map(float,fixture['q']));cmd=list(q);bias=0.0;statuses=[];commands=[]
 pubq=node.create_publisher(JointState,'/joint_states',10)
+try:
+ from xoip_ros2.msg import RobotStateCollection, RobotStateCollectionRobot
+except Exception:
+ RobotStateCollection=None
+pub_col=node.create_publisher(RobotStateCollection,'/joint_states_collection',10) if RobotStateCollection is not None else None
 puben=node.create_publisher(Bool,'/kmpc/enable',10)
 pubseg=node.create_publisher(PoseArray,'/kmpc/segment_left',10)
 names=['Chassis_Y_Joint1','Chassis_Y_Joint2','Chassis_Y_Joint3','Chassis_Z_Joint4']+[f'{side}Arm_Z_Joint{i}' for side in ['Right','Left'] for i in range(1,8)]
@@ -24,6 +29,11 @@ def feedback():
  global q
  q=list(cmd);q[12]+=bias
  m=JointState();m.name=names;m.position=q;m.header.stamp=node.get_clock().now().to_msg();pubq.publish(m)
+ if pub_col is not None:
+  col=RobotStateCollection();col.header.stamp=m.header.stamp
+  for rid,a,b in ((3,0,4),(1,4,11),(2,11,18)):
+   r=RobotStateCollectionRobot();r.robot_id=rid;r.joint_names=[f'joint_{i+1}' for i in range(b-a)];r.joint_position=[math.degrees(q[i]) for i in range(a,b)];col.robots.append(r)
+  pub_col.publish(col)
 def oncmd(m):
  global cmd
  if len(m.position)==18:

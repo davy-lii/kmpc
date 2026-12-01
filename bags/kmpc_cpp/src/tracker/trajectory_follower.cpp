@@ -50,6 +50,7 @@ void TrajectoryFollower::reset() {
   freeze_exec_t_ = 0.0;
   freeze_q_.setZero();
   settle_stable_ticks_ = 0;
+  terminal_settle_elapsed_s_ = 0.0;
   q_meas_prev_.setZero();
   q_meas_prev_stamp_s_ = std::numeric_limits<double>::quiet_NaN();
   have_meas_prev_ = false;
@@ -148,6 +149,7 @@ bool TrajectoryFollower::adopt(const TrajectoryPackage& package,
   freeze_exec_t_ = 0.0;
   freeze_q_ = q_meas;
   settle_stable_ticks_ = 0;
+  terminal_settle_elapsed_s_ = 0.0;
   q_meas_prev_ = q_meas;
   q_meas_prev_stamp_s_ = std::numeric_limits<double>::quiet_NaN();
   have_meas_prev_ = true;
@@ -223,9 +225,7 @@ bool TrajectoryFollower::on_stage_ack(uint64_t generation, uint32_t stage_id,
                            : (std::isfinite(meas_stamp_s) ? meas_stamp_s
                                                          : synthetic_stamp_s_);
   const char* settle_fail = nullptr;
-  bool unused_advance = false;
-  if (!evaluate_stage_settle(q_stage, q_meas.allFinite() ? q_meas : q_cmd_,
-                             age_now, b, &settle_fail, &unused_advance)) {
+  if (!evaluate_stage_settle(q_stage, q_meas, age_now, b, &settle_fail)) {
     state_ = FollowerState::Hold;
     has_package_ = false;
     timeline_frozen_ = false;
@@ -339,50 +339,44 @@ void TrajectoryFollower::fill_barrier_fields(FollowerTick* tick) const {
   tick->barrier_q = package_.samples[b->sample_index];
 }
 
-void TrajectoryFollower::note_feedback(const Vec18& q_meas, double meas_stamp_s,
-                                       double dt) {
+bool TrajectoryFollower::note_feedback(const Vec18& q_meas,
+                                       double meas_stamp_s, double dt) {
   if (!q_meas.allFinite()) {
     dq_meas_valid_ = false;
-    return;
+    return false;
   }
-  double stamp = meas_stamp_s;
-  if (!std::isfinite(stamp)) {
+  const bool synthetic = !std::isfinite(meas_stamp_s);
+  if (synthetic) {
     synthetic_stamp_s_ += std::max(dt, 1e-4);
-    stamp = synthetic_stamp_s_;
   }
-  if (have_meas_prev_ && std::isfinite(q_meas_prev_stamp_s_) &&
-      stamp > q_meas_prev_stamp_s_ + 1e-9) {
-    const double dts = stamp - q_meas_prev_stamp_s_;
+  const double stamp = synthetic ? synthetic_stamp_s_ : meas_stamp_s;
+  const double elapsed = stamp - q_meas_prev_stamp_s_;
+  if (std::isfinite(elapsed) && elapsed <= 1e-9) {
+    // A duplicate contributes no frame. Reordered feedback also invalidates
+    // the velocity until the next sample after the latest accepted stamp.
+    if (elapsed < -1e-9) {
+      dq_meas_valid_ = false;
+    }
+    return false;
+  }
+  dq_meas_valid_ = have_meas_prev_ && (synthetic || std::isfinite(elapsed));
+  if (dq_meas_valid_) {
+    const double dts = std::isfinite(elapsed) ? elapsed : std::max(dt, 1e-4);
     dq_meas_est_ = (q_meas - q_meas_prev_) / dts;
     dq_meas_valid_ = dq_meas_est_.allFinite();
-  } else if (have_meas_prev_ && std::abs(stamp - q_meas_prev_stamp_s_) <= 1e-9) {
-    // Duplicate stamp: keep prior velocity estimate if any.
-  } else if (have_meas_prev_ && stamp < q_meas_prev_stamp_s_ - 1e-9) {
-    // Time went backwards — drop velocity until a fresh pair arrives.
-    dq_meas_valid_ = false;
-  } else if (have_meas_prev_) {
-    // No usable delta; estimate with control dt only when stamps absent path.
-    const double dts = std::max(dt, 1e-4);
-    dq_meas_est_ = (q_meas - q_meas_prev_) / dts;
-    dq_meas_valid_ = dq_meas_est_.allFinite();
-  } else {
-    dq_meas_valid_ = false;
   }
   q_meas_prev_ = q_meas;
   q_meas_prev_stamp_s_ = stamp;
   have_meas_prev_ = true;
   last_meas_stamp_s_ = stamp;
+  return dq_meas_valid_;
 }
 
 bool TrajectoryFollower::evaluate_stage_settle(const Vec18& q_stage,
                                                const Vec18& q_meas,
                                                double now_s,
                                                const StageBoundary* boundary,
-                                               const char** fail_tag,
-                                               bool* advance_stable) const {
-  if (advance_stable != nullptr) {
-    *advance_stable = false;
-  }
+                                               const char** fail_tag) const {
   if (!q_meas.allFinite() || !q_stage.allFinite()) {
     if (fail_tag != nullptr) {
       *fail_tag = "ack_meas_missing";
@@ -398,7 +392,8 @@ bool TrajectoryFollower::evaluate_stage_settle(const Vec18& q_stage,
       return false;
     }
   }
-  if ((q_meas - q_stage).cwiseAbs().maxCoeff() > settle_.q_abs_max_rad) {
+  // Use a strict boundary, matching the sender arrival check.
+  if ((q_meas - q_stage).cwiseAbs().maxCoeff() >= settle_.q_abs_max_rad) {
     if (fail_tag != nullptr) {
       *fail_tag = "ack_pose_drift";
     }
@@ -448,9 +443,6 @@ bool TrajectoryFollower::evaluate_stage_settle(const Vec18& q_stage,
       *fail_tag = "ack_feedback_moving";
     }
     return false;
-  }
-  if (advance_stable != nullptr) {
-    *advance_stable = true;
   }
   return true;
 }
@@ -795,7 +787,7 @@ FollowerTick TrajectoryFollower::step(const Vec18& q_meas, double dt,
     fill_barrier_fields(&last_);
     return last_;
   }
-  note_feedback(q_meas, meas_stamp_s, dtp);
+  const bool new_feedback = note_feedback(q_meas, meas_stamp_s, dtp);
   const double age_now =
       std::isfinite(now_s)
           ? now_s
@@ -938,22 +930,33 @@ FollowerTick TrajectoryFollower::step(const Vec18& q_meas, double dt,
       tick.timeline_frozen = true;
       tick.freeze_q = q_stage;
       const char* settle_fail = nullptr;
-      bool advance = false;
       const bool cmd_near =
-          (q_cmd_ - q_stage).cwiseAbs().maxCoeff() <= settle_.q_abs_max_rad;
+          (q_cmd_ - q_stage).cwiseAbs().maxCoeff() < settle_.q_abs_max_rad;
       const bool pose_ok =
-          evaluate_stage_settle(q_stage, q_meas, age_now, b, &settle_fail,
-                                &advance) &&
+          evaluate_stage_settle(q_stage, q_meas, age_now, b, &settle_fail) &&
           cmd_near;
-      if (pose_ok && advance) {
-        ++settle_stable_ticks_;
-      } else {
+      if (!pose_ok) {
         settle_stable_ticks_ = 0;
+      } else if (new_feedback) {
+        ++settle_stable_ticks_;
       }
       tick.settle_stable_ticks = settle_stable_ticks_;
       const bool stopped =
           settle_stable_ticks_ >= settle_.stable_ticks;
       fill_barrier_fields(&tick);
+      if (!stopped && b->sample_index == package_.samples.size() - 1) {
+        terminal_settle_elapsed_s_ += dtp;
+        if (terminal_settle_elapsed_s_ >= settle_.terminal_wait_max_s) {
+          state_ = FollowerState::Hold;
+          tick.state = state_;
+          tick.action = FollowerAction::ProtectStop;
+          tick.reason = "terminal_settle_timeout";
+          tick.q_ref = q_stage;
+          tick.q_follow = q_stage;
+          last_ = tick;
+          return last_;
+        }
+      }
       if (b->wait_for_external_ack) {
         if (!stopped) {
           tick.q_ref = q_stage;

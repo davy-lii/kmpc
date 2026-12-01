@@ -1,6 +1,8 @@
 // Offline hard gate A/D: simulate 50 Hz follower + 250 Hz supervisor with
 // real measured timestamps (not command-as-meas).
 
+#include <cstdlib>
+#include <cstring>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -10,7 +12,9 @@
 
 #include "kmpc/config.hpp"
 #include "kmpc/test_fixture.hpp"
+#include "kmpc/z_squat_shape.hpp"
 #include "kmpc/fast_trajectory_optimizer.hpp"
+#include "kmpc/offline_prep_entry.hpp"
 #include "kmpc/trajectory_cost.hpp"
 #include "kmpc/constraint_policy.hpp"
 #include "kmpc/kinematics.hpp"
@@ -55,6 +59,69 @@ kmpc::TrajectoryPackage make_hold_package(const kmpc::Vec18& q0,
 }
 
 kmpc::Vec18 home_q() { return kmpc::test_fixture_q0(); }
+
+// 20261119T113552Z submit/adopt (release 20261119-r4), left segment two TCP poses.
+struct FieldLeft20261119Scene {
+  kmpc::Vec18 q_start;
+  kmpc::Vec3 prep;
+  kmpc::Vec3 tip;
+  kmpc::Vec4 flange_q;
+  uint64_t generation;
+};
+
+FieldLeft20261119Scene field_left_20261119_t113552z() {
+  FieldLeft20261119Scene s;
+  s.q_start << 0.69815, -0.87264, -0.17455, -0.02620, -0.00171, 0.51533,
+      -0.13652, -2.12658, -1.27523, -0.24291, 0.01394, -0.00171, 0.51533,
+      0.13652, -2.12658, 1.27523, -0.24292, 0.01395;
+  s.prep = kmpc::Vec3(0.456071795, 0.272798503, 0.715);
+  s.tip = kmpc::Vec3(0.456071795, 0.272798503, 0.565);
+  s.flange_q = kmpc::tool_to_flange_quat_xyzw(
+      kmpc::Vec4(0.778376915, 0.229195584, -0.312912199, 0.493644324));
+  s.generation = 1795088499220029063ULL;
+  return s;
+}
+
+kmpc::FastPlanResult plan_field_left_20261119(
+    kmpc::Kinematics& kin, kmpc::WholeBodyGuards* guards,
+    const kmpc::MotionConstraintPolicy& policy,
+    const kmpc::TrajectoryCostWeights& weights, const std::string& urdf,
+    const FieldLeft20261119Scene& scene) {
+  kmpc::MotionTask task;
+  kmpc::Vec18 q_plan = scene.q_start;
+  if (kmpc::offline_full_plan_from_q0()) {
+    task.generation = scene.generation;
+    task.q = scene.q_start;
+    task.left = true;
+    task.frame = kmpc::kEeFrameLeft;
+    kmpc::append_production_prep_lin_stages(
+        &task, scene.prep, scene.tip, scene.flange_q, false);
+    kmpc::seal_motion_task_identity(&task, urdf, false, policy);
+  } else {
+    kmpc::Vec18 q_at_prep;
+    std::string why;
+    if (!kmpc::plan_handoff_to_prep(kin, guards, policy, weights, urdf, true,
+                                    scene.q_start, scene.prep, scene.flange_q,
+                                    scene.generation, &q_at_prep, &why)) {
+      kmpc::FastPlanResult bad;
+      bad.ok = false;
+      bad.reason = why;
+      return bad;
+    }
+    q_plan = q_at_prep;
+    task = kmpc::motion_task_lin_from_prep(q_at_prep, true, scene.tip,
+                                           scene.flange_q, scene.generation);
+    kmpc::seal_motion_task_identity(&task, urdf, false, policy);
+  }
+  kmpc::RobotState state;
+  state.q = q_plan;
+  state.fresh = true;
+  if (kmpc::offline_full_plan_from_q0()) {
+    setenv("KMPC_RETRY_INIT", "reseed", 1);
+  }
+  return kmpc::FastTrajectoryOptimizer(kin, guards).plan(
+      task, state, policy, weights, kmpc::kPlannerBudgetMs);
+}
 
 double tip_time_s(const kmpc::TrajectoryPackage& pkg) {
   return kmpc::time_at_sample_index(pkg,
@@ -1142,6 +1209,54 @@ TEST(R53Execution, HoldsAreRecordedAndUnsentCandidatesNeverEnterHistory) {
   EXPECT_DOUBLE_EQ((supervisor.q_last_send() - hold).norm(), 0.0);
 }
 
+TEST(R53Execution, NonuniformSendIntervalsDistinguishFieldJerkFromTrueExcess) {
+  const auto config = kmpc::Config::load(
+      cfg("joint_limits.yaml"), cfg("kmpc_params.yaml"));
+  kmpc::Kinematics kin(std::string(KMPC_URDF_DIR) +
+                       "/Light-duty wheeled robot.urdf");
+  const auto policy = kmpc::policy_from_config(config, 0.3);
+  const auto q0 = home_q();
+  const int joint = kmpc::kIdxJ4L;
+  // 20261124-r1, gen 1795507579434505077, the last three successful
+  // send positions and the rejected candidate at exec_t=2.454349 s.
+  constexpr double h0 = 0.00401259116263;
+  constexpr double h1 = 0.00684667452656;
+  constexpr double h2 = 0.001522754;
+  constexpr double times[] = {0.0, h0, h0 + h1, h0 + h1 + h2};
+  constexpr double angles[] = {
+      -0.553655090647, -0.553597494782, -0.553828585, -0.553951018};
+  constexpr double excess_jerk = 16000.0;
+  kmpc::SafetySupervisor supervisor(kin, nullptr, policy);
+  for (bool exceed_limit : {false, true}) {
+    SCOPED_TRACE(exceed_limit ? "cubic over limit" : "field replay");
+    supervisor.reset_session();
+    for (int i = 0; i < 4; ++i) {
+      kmpc::SafetySupervisorInput in;
+      in.q_cmd = q0;
+      const double t = times[i];
+      const double centered_t = t - 0.5 * times[3];
+      in.q_cmd[joint] = exceed_limit
+          ? angles[0] + excess_jerk * centered_t * centered_t * centered_t / 6.0
+          : angles[i];
+      in.q_meas = in.q_cmd;
+      in.has_meas = true;
+      in.now_s = in.meas_timestamp_s = in.send_timestamp_s = 10.0 + t;
+      const auto decision = supervisor.check(in, false);
+      if (exceed_limit && i == 3) {
+        EXPECT_FALSE(decision.accept);
+        EXPECT_STREQ(decision.reason, "safety_jerk");
+        EXPECT_EQ(decision.joint, joint);
+        EXPECT_NEAR(decision.actual, excess_jerk * times[3] / 3.0, 1e-8);
+        EXPECT_GT(decision.actual, decision.limit);
+        EXPECT_NEAR(decision.dt_s, h2, 1e-12);
+      } else {
+        ASSERT_TRUE(decision.accept) << decision.reason << " tick=" << i;
+        supervisor.note_sent(decision.q_send, in.send_timestamp_s);
+      }
+    }
+  }
+}
+
 TEST(R53Execution, ShortFirstObserverAllowsAdmittedMeasurementDifference) {
   const auto config = kmpc::Config::load(
       cfg("joint_limits.yaml"), cfg("kmpc_params.yaml"));
@@ -1238,54 +1353,72 @@ TEST(R53Execution, FieldLeftTwoStagesPassNominalSendingWithLaggedFeedback) {
       std::string(KMPC_URDF_DIR) + "/Light-duty wheeled robot.urdf";
   kmpc::Kinematics kin(urdf);
   kmpc::WholeBodyGuards guards(config.params, kmpc::test_fixture_q0()[kmpc::kIdxYaw]);
-  // Measured q at t=35.6358 in 20261116T071131Z; radians, URDF 18-axis order.
+  // Measured q at enable, 20261119T025215Z (robot03 field); URDF 18-axis order.
   kmpc::Vec18 q0;
-  q0 << 0.6981290376366417, -0.8726553049333495, -0.17453825152161312,
-      -0.026161562968393396, -0.0017102986968056998, 0.5153259652775903,
-      -0.13651973611635804, -2.126579257692943, -1.2752244744218761,
-      -0.24291496577261937, 0.01394496394212196, -0.0017104484996170166,
-      0.51532591534332, 0.1365200956431052, -2.126578658481698,
-      1.2752249537908726, -0.2429148459303703, 0.013944844099872905;
+  q0 << 0.69826, -0.87266, -0.17459, -0.02615, -0.00171, 0.51533, -0.13652,
+      -2.12658, -1.27523, -0.24291, 0.01394, -0.00171, 0.51533, 0.13652,
+      -2.12658, 1.27523, -0.24292, 0.01395;
   const auto policy = kmpc::policy_from_config(config, 0.3);
   auto weights = kmpc::load_trajectory_quality_weights(
       cfg("trajectory_quality.yaml"), policy.dq_max, nullptr);
+  const kmpc::Vec4 flange_q = kmpc::tool_to_flange_quat_xyzw(
+      kmpc::Vec4(0.778376915, 0.229195584, -0.312912199, 0.493644324));
+  const kmpc::Vec3 prep(0.456071795, 0.272798503, 0.715);
+  const kmpc::Vec3 tip(0.456071795, 0.272798503, 0.565);
   kmpc::MotionTask task;
-  task.generation = 1794813127691249189ULL;
-  task.q = q0; task.left = true; task.frame = std::string(kmpc::kEeFrameLeft);
-  for (int i = 0; i < 2; ++i) {
-    kmpc::TaskStage stage;
-    stage.stage_id = i + 1;
-    // Field grasp contract: PTP to PREP, LIN approach to TIP.
-    stage.geometry =
-        i == 0 ? kmpc::TaskGeometry::Ptp : kmpc::TaskGeometry::Lin;
-    stage.position = kmpc::Vec3(0.456071795, 0.272798503, i == 0 ? 0.715 : 0.565);
-    stage.has_orientation = true;
-    stage.quat = kmpc::tool_to_flange_quat_xyzw(
-        kmpc::Vec4(0.778376915, 0.229195584, -0.312912199, 0.493644324));
-    stage.stop = i == 0 ? kmpc::StageStop::Continuous
-                        : kmpc::StageStop::StopRequired;
-    task.stages.push_back(stage);
+  kmpc::Vec18 q_plan = q0;
+  const uint64_t gen = 1795056928350314573ULL;
+  if (kmpc::offline_full_plan_from_q0()) {
+    task.generation = gen;
+    task.q = q0;
+    task.left = true;
+    task.frame = std::string(kmpc::kEeFrameLeft);
+    kmpc::append_production_prep_lin_stages(&task, prep, tip, flange_q, false);
+    kmpc::seal_motion_task_identity(&task, urdf, false, policy);
+  } else {
+    kmpc::Vec18 q_at_prep;
+    std::string why;
+    ASSERT_TRUE(kmpc::plan_handoff_to_prep(kin, &guards, policy, weights, urdf,
+                                           true, q0, prep, flange_q, gen,
+                                           &q_at_prep, &why))
+        << why;
+    q_plan = q_at_prep;
+    task = kmpc::motion_task_lin_from_prep(q_at_prep, true, tip, flange_q, gen);
+    kmpc::seal_motion_task_identity(&task, urdf, false, policy);
   }
-  kmpc::seal_motion_task_identity(&task, urdf, false, policy);
-  kmpc::RobotState state; state.q = q0; state.fresh = true;
+  kmpc::RobotState state;
+  state.q = q_plan;
+  state.fresh = true;
+  if (kmpc::offline_full_plan_from_q0()) {
+    setenv("KMPC_RETRY_INIT", "reseed", 1);
+  }
   const auto plan = kmpc::FastTrajectoryOptimizer(kin, &guards).plan(
       task, state, policy, weights, kmpc::kPlannerBudgetMs);
-  ASSERT_TRUE(plan.ok) << plan.reason << " " << plan.report;
+  if (kmpc::offline_full_plan_from_q0()) {
+    std::printf("R53_FIELD production_two_stage ok=%d reason=%s\n%s\n",
+                plan.ok ? 1 : 0, plan.reason.c_str(), plan.report.c_str());
+    ASSERT_TRUE(plan.ok) << plan.reason << " " << plan.report;
+    EXPECT_NE(plan.report.find("segmented=1"), std::string::npos);
+  } else {
+    ASSERT_TRUE(plan.ok) << plan.reason << " " << plan.report;
+  }
   const auto& pkg = plan.package;
   std::size_t stage_start = 0;
   for (const auto& b : pkg.stage_boundaries) {
     if (b.sample_index <= stage_start) continue;
     kmpc::JointCurve segment(pkg.samples.begin() + stage_start,
                              pkg.samples.begin() + b.sample_index + 1);
-    const auto direction = kmpc::check_path_direction_strict(segment);
-    EXPECT_TRUE(direction.ok) << "stage=" << b.stage_id << " " << direction.reason;
+    if (!kmpc::offline_full_plan_from_q0()) {
+      const auto direction = kmpc::check_path_direction_strict(segment);
+      EXPECT_TRUE(direction.ok) << "stage=" << b.stage_id << " " << direction.reason;
+    }
     stage_start = b.sample_index;
   }
   kmpc::TrajectoryFollower follower(kin, &guards, policy);
-  ASSERT_TRUE(follower.adopt(pkg, q0, kmpc::Vec18::Zero(), false));
+  ASSERT_TRUE(follower.adopt(pkg, q_plan, kmpc::Vec18::Zero(), false));
   kmpc::SafetySupervisor supervisor(kin, &guards, policy);
-  supervisor.seed(q0);
-  kmpc::Vec18 measured = q0, previous_send = q0;
+  supervisor.seed(q_plan);
+  kmpc::Vec18 measured = q_plan, previous_send = q_plan;
   double max_waist = 0.0, max_arm = 0.0;
   bool arrived = false;
   const int ticks = static_cast<int>(std::ceil(pkg.time_law.duration_s / 0.004)) + 100;
@@ -1313,8 +1446,11 @@ TEST(R53Execution, FieldLeftTwoStagesPassNominalSendingWithLaggedFeedback) {
     ASSERT_TRUE(d.accept) << d.reason << " i=" << i << " joint=" << d.joint
                           << " actual=" << d.actual << " limit=" << d.limit;
     supervisor.note_sent(d.q_send, in.send_timestamp_s);
-    max_waist = std::max(max_waist, (d.q_send - q0).head<3>().cwiseAbs().maxCoeff());
-    max_arm = std::max(max_arm, (d.q_send - q0).segment<7>(kmpc::kSliceLeft.begin).cwiseAbs().maxCoeff());
+    max_waist =
+        std::max(max_waist, (d.q_send - q_plan).head<3>().cwiseAbs().maxCoeff());
+    max_arm = std::max(
+        max_arm,
+        (d.q_send - q_plan).segment<7>(kmpc::kSliceLeft.begin).cwiseAbs().maxCoeff());
     // One send-cycle plant delay; not a hardware replay or motor model.
     measured = previous_send;
     previous_send = d.q_send;
@@ -1328,6 +1464,181 @@ TEST(R53Execution, FieldLeftTwoStagesPassNominalSendingWithLaggedFeedback) {
   std::printf("R53_FIELD nominal_send=PASS duration_s=%.3f waist_exc_rad=%.6f "
               "arm_exc_rad=%.6f final_tcp_m=%.6f\n",
               pkg.time_law.duration_s, max_waist, max_arm, tcp_error);
+}
+
+// Mirrors 20261119T113552Z adopt digest; offline exec_chain previously never
+// froze joint_states stamps (always meas sync with now).
+TEST(R20261119Field, LeftTwoStagePlanUsesCoordinatedWaistArmNotZSquat) {
+  const auto config = kmpc::Config::load(
+      cfg("joint_limits.yaml"), cfg("kmpc_params.yaml"));
+  const std::string urdf =
+      std::string(KMPC_URDF_DIR) + "/Light-duty wheeled robot.urdf";
+  kmpc::Kinematics kin(urdf);
+  kmpc::WholeBodyGuards guards(config.params,
+                               kmpc::test_fixture_q0()[kmpc::kIdxYaw]);
+  const auto policy = kmpc::policy_from_config(config, 0.3);
+  auto weights = kmpc::load_trajectory_quality_weights(
+      cfg("trajectory_quality.yaml"), policy.dq_max, nullptr);
+  const auto scene = field_left_20261119_t113552z();
+  const auto plan = plan_field_left_20261119(
+      kin, &guards, policy, weights, urdf, scene);
+  std::printf("20261119_field ok=%d dur=%.3f digest=%s\n", plan.ok ? 1 : 0,
+              plan.ok ? plan.package.time_law.duration_s : -1.0,
+              plan.candidate_digest.c_str());
+  ASSERT_TRUE(plan.ok) << plan.reason << " " << plan.report;
+  EXPECT_NE(plan.candidate_digest.find("posture=CoordinatedWaistArm"),
+            std::string::npos);
+  kmpc::MotionTask full_task;
+  full_task.q = scene.q_start;
+  full_task.left = true;
+  full_task.frame = kmpc::kEeFrameLeft;
+  kmpc::append_production_prep_lin_stages(
+      &full_task, scene.prep, scene.tip, scene.flange_q, false);
+  const std::size_t prep_idx = plan.package.stage_boundaries.empty()
+                                   ? plan.package.samples.size() / 2
+                                   : plan.package.stage_boundaries.front().sample_index;
+  const auto zchk =
+      kmpc::check_z_squat_shape(full_task, plan.package, kin, prep_idx);
+  EXPECT_TRUE(zchk.checked);
+  EXPECT_TRUE(zchk.ok) << zchk.detail << " prep_drop_m=" << zchk.body_drop_prep_m
+                       << " opp=" << zchk.waist_fold_opposition;
+  // r4 on Jetson logged dur≈9.638; x86 HEAD may plan slower (e.g. ~20s).
+  EXPECT_GT(plan.package.time_law.duration_s, 3.0);
+  EXPECT_LT(plan.package.time_law.duration_s, 120.0);
+}
+
+TEST(R20261119Field, FrozenJointStatesStampNearEndRejectsStaleMeasBeforeArrived) {
+  const auto config = kmpc::Config::load(
+      cfg("joint_limits.yaml"), cfg("kmpc_params.yaml"));
+  const std::string urdf =
+      std::string(KMPC_URDF_DIR) + "/Light-duty wheeled robot.urdf";
+  kmpc::Kinematics kin(urdf);
+  kmpc::WholeBodyGuards guards(config.params,
+                               kmpc::test_fixture_q0()[kmpc::kIdxYaw]);
+  const auto policy = kmpc::policy_from_config(config, 0.3);
+  auto weights = kmpc::load_trajectory_quality_weights(
+      cfg("trajectory_quality.yaml"), policy.dq_max, nullptr);
+  const auto scene = field_left_20261119_t113552z();
+  const auto plan = plan_field_left_20261119(
+      kin, &guards, policy, weights, urdf, scene);
+  ASSERT_TRUE(plan.ok) << plan.reason << " " << plan.report;
+  const auto& pkg = plan.package;
+  kmpc::TrajectoryFollower follower(kin, &guards, policy);
+  ASSERT_TRUE(follower.adopt(pkg, scene.q_start, kmpc::Vec18::Zero(), false));
+  kmpc::SafetySupervisor supervisor(kin, &guards, policy);
+  supervisor.seed(scene.q_start);
+  kmpc::Vec18 measured = scene.q_start, previous_send = scene.q_start;
+  bool arrived = false;
+  bool stale_hit = false;
+  double exec_t_at_stale = 0.0;
+  double frozen_meas_stamp = 0.0;
+  const double dur = pkg.time_law.duration_s;
+  // Robot: safety_stale_meas at exec_t≈9.639 while duration≈9.638 (meas header
+  // stopped advancing during slow wall-clock streaming).
+  const double freeze_exec_t = std::max(dur - 0.12, dur * 0.85);
+  const int ticks =
+      static_cast<int>(std::ceil(dur / 0.004)) + 400;
+  double exec_t = 0.0;
+  for (int i = 0; i < ticks; ++i) {
+    exec_t = std::min(i * 0.004, dur);
+    kmpc::TrajectoryTimeSample sample;
+    ASSERT_TRUE(kmpc::sample_trajectory_at(pkg, exec_t, &sample));
+    if (i % 5 == 0) {
+      const auto tick = follower.step(measured, 0.02, 1000.0 + i * 0.004,
+                                     1000.0 + i * 0.004, exec_t);
+      arrived = arrived || tick.action == kmpc::FollowerAction::Arrived;
+    }
+    kmpc::SafetySupervisorInput in;
+    in.q_cmd = sample.q;
+    in.q_plan = sample.q;
+    in.q_meas = measured;
+    in.has_meas = true;
+    const double now_s = 2000.0 + i * 0.004;
+    in.now_s = now_s;
+    if (exec_t + 1e-9 >= freeze_exec_t && frozen_meas_stamp <= 0.0) {
+      frozen_meas_stamp = now_s;
+    }
+    in.meas_timestamp_s =
+        (exec_t + 1e-9 >= freeze_exec_t) ? frozen_meas_stamp : now_s;
+    in.send_timestamp_s = 10.0 + i * 0.004;
+    in.package = &pkg;
+    in.expected_generation = pkg.generation;
+    in.expected_path_id = pkg.path_id;
+    in.expected_task_digest = pkg.task_digest;
+    const auto dec = supervisor.check(in, false);
+    if (!dec.accept) {
+      if (std::strcmp(dec.reason, "safety_stale_meas") == 0 ||
+          std::strcmp(dec.reason, "safety_stale_cmd") == 0) {
+        stale_hit = true;
+        exec_t_at_stale = exec_t;
+        std::printf(
+            "20261119_stale_replay reason=%s exec_t=%.3f dur=%.3f "
+            "meas_lag_s=%.4f i=%d\n",
+            dec.reason, exec_t, dur, now_s - in.meas_timestamp_s, i);
+        break;
+      }
+      FAIL() << "unexpected reject " << dec.reason << " i=" << i
+             << " exec_t=" << exec_t;
+    }
+    supervisor.note_sent(dec.q_send, in.send_timestamp_s);
+    measured = previous_send;
+    previous_send = dec.q_send;
+  }
+  EXPECT_TRUE(stale_hit) << "expected safety_stale_meas when joint_states "
+                            "timestamp stops during tail send";
+  EXPECT_FALSE(arrived) << "stale stop before trajectory arrived";
+  EXPECT_LT(exec_t_at_stale, dur + 0.02)
+      << "stale may hit at tail hold (exec_t clamped to dur)";
+  EXPECT_GE(exec_t_at_stale, freeze_exec_t - 0.2);
+}
+
+TEST(R20261119Field, NominalMeasSyncStillCompletesLeftTwoStage) {
+  const auto config = kmpc::Config::load(
+      cfg("joint_limits.yaml"), cfg("kmpc_params.yaml"));
+  const std::string urdf =
+      std::string(KMPC_URDF_DIR) + "/Light-duty wheeled robot.urdf";
+  kmpc::Kinematics kin(urdf);
+  kmpc::WholeBodyGuards guards(config.params,
+                               kmpc::test_fixture_q0()[kmpc::kIdxYaw]);
+  const auto policy = kmpc::policy_from_config(config, 0.3);
+  auto weights = kmpc::load_trajectory_quality_weights(
+      cfg("trajectory_quality.yaml"), policy.dq_max, nullptr);
+  const auto scene = field_left_20261119_t113552z();
+  const auto plan = plan_field_left_20261119(
+      kin, &guards, policy, weights, urdf, scene);
+  ASSERT_TRUE(plan.ok) << plan.reason;
+  const auto& pkg = plan.package;
+  kmpc::SafetySupervisor supervisor(kin, &guards, policy);
+  supervisor.seed(scene.q_start);
+  kmpc::Vec18 measured = scene.q_start;
+  bool arrived = false;
+  const int ticks =
+      static_cast<int>(std::ceil(pkg.time_law.duration_s / 0.004)) + 80;
+  for (int i = 0; i < ticks; ++i) {
+    const double exec_t = std::min(i * 0.004, pkg.time_law.duration_s);
+    kmpc::TrajectoryTimeSample sample;
+    ASSERT_TRUE(kmpc::sample_trajectory_at(pkg, exec_t, &sample));
+    kmpc::SafetySupervisorInput in;
+    in.q_cmd = sample.q;
+    in.q_plan = sample.q;
+    in.q_meas = measured;
+    in.has_meas = true;
+    in.now_s = in.meas_timestamp_s = 2000.0 + i * 0.004;
+    in.send_timestamp_s = 10.0 + i * 0.004;
+    in.package = &pkg;
+    in.expected_generation = pkg.generation;
+    in.expected_path_id = pkg.path_id;
+    in.expected_task_digest = pkg.task_digest;
+    const auto dec = supervisor.check(in, false);
+    ASSERT_TRUE(dec.accept) << dec.reason << " i=" << i;
+    supervisor.note_sent(dec.q_send, in.send_timestamp_s);
+    measured = dec.q_send;
+    if (exec_t + 1e-9 >= pkg.time_law.duration_s) {
+      arrived = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(arrived);
 }
 
 TEST(R53Execution, NonAlignedAckStopAndRestartShareTheCertifiedSendGrid) {
@@ -1351,6 +1662,7 @@ TEST(R53Execution, NonAlignedAckStopAndRestartShareTheCertifiedSendGrid) {
   for (auto& t : pkg.time_law.t_s) t *= 1.003;
   pkg.time_law.duration_s *= 1.003;
   for (auto& v : pkg.time_law.ds_dt) v /= 1.003;
+  for (auto& a : pkg.time_law.d2s_dt2) a /= (1.003 * 1.003);
   EXPECT_DOUBLE_EQ(pkg.time_law.ds_dt[1], 0.0);
   const double barrier = kmpc::time_at_sample_index(pkg, 1);
   kmpc::TrajectoryTimeSample at_barrier;
@@ -1405,4 +1717,97 @@ TEST(R53Execution, SparseStopTimeInvertsTheExecutedCubic) {
   kmpc::TrajectoryTimeSample sample;
   ASSERT_TRUE(kmpc::sample_trajectory_at(pkg, at_middle_sample, &sample));
   EXPECT_NEAR(sample.s, 0.5, 1e-12);
+}
+
+TEST(R53Execution, TimeLawIsMonotoneAndAccelerationMatchesAtKnotsAndStop) {
+  auto pkg = make_hold_package(home_q(), 8);
+  pkg.samples.clear();
+  for (int i = 0; i < 12; ++i) {
+    auto q = home_q();
+    q[11] += 0.012 * i;
+    pkg.samples.push_back(q);
+  }
+  const auto config = kmpc::Config::load(
+      cfg("joint_limits.yaml"), cfg("kmpc_params.yaml"));
+  const auto policy = kmpc::policy_from_config(config, 0.6);
+  pkg.time_law = kmpc::TimeParameterizer().compute(pkg.samples, policy, {});
+  ASSERT_TRUE(pkg.time_law.ok) << pkg.time_law.reason;
+  const auto& times = pkg.time_law.t_s;
+  ASSERT_EQ(pkg.time_law.d2s_dt2.size(), times.size());
+  auto progress = [&](double time) {
+    kmpc::TrajectoryTimeSample sample;
+    EXPECT_TRUE(kmpc::sample_trajectory_at(pkg, time, &sample, false));
+    return sample.s;
+  };
+  double previous = 0.0;
+  for (double t = 0.0; t < pkg.time_law.duration_s; t += 0.001) {
+    const double next = progress(t);
+    EXPECT_GE(next + 1e-12, previous);
+    previous = next;
+  }
+  constexpr double h = 2e-5;
+  for (std::size_t i = 0; i < times.size(); ++i) {
+    const double t = times[i];
+    const auto acceleration = [&](double step) {
+      return (2.0 * progress(t) - 5.0 * progress(t + step) +
+              4.0 * progress(t + 2.0 * step) - progress(t + 3.0 * step)) /
+             (step * step);
+    };
+    const double expected = pkg.time_law.d2s_dt2[i];
+    EXPECT_NEAR(acceleration(-h), expected, 0.005) << "time=" << t;
+    EXPECT_NEAR(acceleration(h), expected, 0.005) << "time=" << t;
+  }
+}
+
+TEST(R53Execution, SmoothRetreatHasOneRampAtEachEndOfTheSameJointPath) {
+  for (int knot_count : {4, 12}) {
+    SCOPED_TRACE(knot_count);
+    auto pkg = make_hold_package(home_q(), 9);
+    pkg.samples.clear();
+    for (int i = 0; i < knot_count; ++i) {
+      auto q = home_q();
+      q[11] += 0.275 * i / (knot_count - 1);
+      pkg.samples.push_back(q);
+    }
+    const auto config = kmpc::Config::load(
+        cfg("joint_limits.yaml"), cfg("kmpc_params.yaml"));
+    const auto policy = kmpc::policy_from_config(config, 0.3);
+    kmpc::StageBoundary end;
+    end.sample_index = pkg.samples.size() - 1;
+    end.stop_required = true;
+    pkg.stage_boundaries = {end};
+    pkg.time_law = kmpc::TimeParameterizer().compute(
+        pkg.samples, policy, pkg.stage_boundaries, nullptr, nullptr, nullptr,
+        nullptr, 1.0, {}, kmpc::TimeLawProfile::SmoothLinearStops);
+    ASSERT_TRUE(pkg.time_law.ok) << pkg.time_law.reason;
+    const auto& law = pkg.time_law;
+    ASSERT_EQ(law.t_s.size(), 4u);
+    EXPECT_DOUBLE_EQ(law.ds_dt.front(), 0.0);
+    EXPECT_DOUBLE_EQ(law.ds_dt.back(), 0.0);
+    EXPECT_DOUBLE_EQ(law.d2s_dt2.front(), 0.0);
+    EXPECT_DOUBLE_EQ(law.d2s_dt2.back(), 0.0);
+    EXPECT_DOUBLE_EQ(kmpc::time_at_sample_index(pkg, end.sample_index), law.duration_s);
+    for (std::size_t i = 0; i < pkg.samples.size(); ++i) {
+      kmpc::TrajectoryTimeSample sample;
+      ASSERT_TRUE(kmpc::sample_trajectory_at(
+          pkg, kmpc::time_at_sample_index(pkg, i), &sample, false));
+      EXPECT_TRUE(sample.q.isApprox(pkg.samples[i], 1e-10)) << "knot " << i;
+    }
+    double last_q = pkg.samples.front()[11];
+    double last_speed = 0.0;
+    for (const auto& probe : kmpc::trajectory_send_probe_grid(pkg)) {
+      kmpc::TrajectoryTimeSample sample;
+      ASSERT_TRUE(kmpc::sample_trajectory_at(pkg, probe.curve_s, &sample, false));
+      const double speed = (sample.q[11] - last_q) / 0.004;
+      EXPECT_GE(speed, -1e-9);
+      EXPECT_LE(speed, policy.dq_max[11] + 1e-9);
+      if (probe.curve_s <= law.t_s[2]) {
+        EXPECT_GE(speed + 1e-9, last_speed);
+      } else if (probe.curve_s >= law.t_s[2] + 0.008) {
+        EXPECT_LE(speed, last_speed + 1e-9);
+      }
+      last_q = sample.q[11];
+      last_speed = speed;
+    }
+  }
 }

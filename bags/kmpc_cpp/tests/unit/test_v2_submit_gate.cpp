@@ -6,6 +6,25 @@ using kmpc::V2PlanPhase;
 using kmpc::V2SubmitGate;
 using kmpc::V2TaskId;
 
+TEST(V2ArrivalStatus, V2KeepsTaskGenerationWhenLineTrackerIsIdle) {
+  // 20261119T113552Z: status stayed goal_generation=0 / arrived=False after
+  // V2 adopt, so upstream never sent the return. Line tracker was unused.
+  const auto st = kmpc::arrival_status(
+      true, 1795088499220029063ULL, true, 0, false);
+  EXPECT_EQ(st.goal_generation, 1795088499220029063ULL);
+  EXPECT_TRUE(st.arrived);
+  const auto waiting = kmpc::arrival_status(
+      true, 1795088499220029063ULL, false, 0, false);
+  EXPECT_EQ(waiting.goal_generation, 1795088499220029063ULL);
+  EXPECT_FALSE(waiting.arrived);
+}
+
+TEST(V2ArrivalStatus, LegacyLineStillUsesTracker) {
+  const auto st = kmpc::arrival_status(false, 0, false, 9, true);
+  EXPECT_EQ(st.goal_generation, 9u);
+  EXPECT_TRUE(st.arrived);
+}
+
 TEST(V2SubmitGate, FirstTaskSubmitsOnceThenPolls) {
   V2SubmitGate gate;
   const V2TaskId id{5, 1001};

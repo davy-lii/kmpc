@@ -1,6 +1,5 @@
-# xoip robot_id → URDF 活动关节（顺序与 stream 数组下标一致）
-# 输入单位：度；内部 /joint_states：弧度
-# 名字与真机聚合 /joint_states 一致。
+# xoip robot_id → URDF 活动关节（顺序与 /joint_states_collection 的 joint_position 下标一致）
+# 输入单位：度（消息里的 joint_1 名字不参与映射）；核内弧度。
 robots:
   1:
     name: right_arm

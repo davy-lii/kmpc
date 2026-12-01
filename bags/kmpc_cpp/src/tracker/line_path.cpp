@@ -738,7 +738,11 @@ bool CartesianTracker::line_build(
   std::string pose_decision="disabled";
   std::string reverse_decision=reverse_last_line_enable_ ? "skipped" : "disabled";
   const bool recovering_pitch=torso_pitch_max_>0 && std::abs(q0.head<3>().sum())>torso_pitch_max_+1e-6;
-  if (recovering_pitch && upper_.waist_locked) { line_.reason="waist_locked_outside"; return false; }
+  if (upper_.waist_locked) {
+    line_.reason = recovering_pitch ? "waist_locked_outside"
+                                    : "waist_locked_incompatible";
+    return false;
+  }
   // A new preparation+tip probe replaces any prior chain commitment.
   if(line_tip_.has_value()) successor_plan_=SuccessorPlan{};
 

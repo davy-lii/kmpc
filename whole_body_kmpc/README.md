@@ -224,7 +224,7 @@ ros2 run whole_body_kmpc reach_check --ros-args -p side:=left -p tol_m:=0.02
 | `/kmpc/enable` | 订 | `false` 停止下发 stream。 |
 | `/kmpc/mode` | 订 | `single_ee` / `dual_carry` / `hold`（相对约束 dual_carry 尚未启用）。 |
 | `/kmpc/q_target` | 订 | 关节目标（弧度）。有笛卡尔目标时优先跟笛卡尔。 |
-| `/joint_states` | 订 | 仿真反馈，弧度，URDF 名。 |
+| `/joint_states_collection` | 订 | 真机反馈。度，`robot_id` 1/2/3，进核前转弧度。 |
 | `/xoip/robot/joint_stream_cmd` | 发 | **度**；每拍腰/右/左各一条。 |
 | `/kmpc/debug/ee_error` | 发 | `[eLx,eLy,eLz, eRx,eRy,eRz]` 米。 |
 | `/kmpc/debug/status` | 发 | enable、eL/eR、求解时间、`tracking_state`、`waist_locked`。 |

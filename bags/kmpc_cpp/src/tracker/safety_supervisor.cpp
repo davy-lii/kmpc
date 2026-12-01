@@ -40,6 +40,8 @@ void SafetySupervisor::seed(const Vec18& q_safe) {
   has_vel_ = false;
   has_acc_ = false;
   t_last_send_s_ = -1.0;
+  last_interval_s_ = 0.0;
+  previous_interval_s_ = 0.0;
   start_anchor_ = q_safe;
   has_start_anchor_ = has_safe_;
 }
@@ -56,6 +58,8 @@ void SafetySupervisor::reset_session() {
   has_vel_ = false;
   has_acc_ = false;
   t_last_send_s_ = -1.0;
+  last_interval_s_ = 0.0;
+  previous_interval_s_ = 0.0;
 }
 
 void SafetySupervisor::set_start_anchor(const Vec18& q_start) {
@@ -67,6 +71,19 @@ void SafetySupervisor::set_start_anchor(const Vec18& q_start) {
   has_start_anchor_ = true;
   last_safe_ = q_start;
   has_safe_ = true;
+}
+
+SafetySupervisor::DerivativeIntervals SafetySupervisor::derivative_intervals(
+    double send_s, double nominal_dt) const {
+  const double dt = send_s > 0.0 && t_last_send_s_ > 0.0
+                        ? std::max(send_s - t_last_send_s_, 1e-4)
+                        : std::max(nominal_dt, 1e-4);
+  const double last = last_interval_s_ > 0.0 ? last_interval_s_ : dt;
+  const double previous = previous_interval_s_ > 0.0 ? previous_interval_s_ : last;
+  // Adjacent interval velocities are centered at different midpoints.
+  // With these spans, successive differences are exact on a cubic even
+  // when the sender alternates between long and short intervals.
+  return {dt, 0.5 * (dt + last), (dt + last + previous) / 3.0};
 }
 
 SafetyDecision SafetySupervisor::check(const SafetySupervisorInput& in,
@@ -111,15 +128,11 @@ SafetyDecision SafetySupervisor::check(const SafetySupervisorInput& in,
 
   // Adjacent-send kinematics: ignore caller q_prev.
   const Vec18 q_prev_send = has_last_send_ ? q_last_send_ : in.q_cmd;
-  double dt = std::max(in.dt, 1e-4);
   const double send_s = in.send_timestamp_s > 0.0
                             ? in.send_timestamp_s : in.now_s;
-  if (has_last_send_ && send_s > 0.0 && t_last_send_s_ > 0.0) {
-    dt = std::max(send_s - t_last_send_s_, 1e-4);
-  }
+  const auto intervals = derivative_intervals(send_s, in.dt);
+  const double dt = intervals.step;
   out.dt_s = dt;
-
-  Vec18 a_cmd_all = Vec18::Zero();
   for (int j = 0; j < kNDof; ++j) {
     out.joint = j;
     const double dq_max = std::max(policy_.dq_max[j], 1e-6);
@@ -136,22 +149,24 @@ SafetyDecision SafetySupervisor::check(const SafetySupervisorInput& in,
         policy_.a_max_calibrated ? ddq_pol : std::max(ddq_pol, dq_max / 0.02);
     const double dv = std::abs(v_cmd - v_prev);
     out.velocity = v_cmd;
-    out.acceleration = (v_cmd - v_prev) / dt;
-    if (dv > 4.0 * ddq_soft * dt + 1e-6) {
+    out.acceleration = (v_cmd - v_prev) / intervals.acceleration;
+    const double dv_limit = 4.0 * ddq_soft * intervals.acceleration + 1e-6;
+    if (dv > dv_limit) {
       out.actual = dv;
-      out.limit = 4.0 * ddq_soft * dt + 1e-6;
+      out.limit = dv_limit;
       return reject("safety_accel");
     }
-    a_cmd_all[j] = (v_cmd - v_prev) / dt;
     // Jerk gate only after we have a prior accepted accel, and only with a
     // generous software band (uncalibrated device jerk is not hardware fact).
     if (has_acc_) {
       const double j_pol = std::max(policy_.dddq_max[j], 1e-6);
       const double j_soft =
           policy_.j_max_calibrated ? j_pol : std::max(j_pol, ddq_soft / 0.02);
-      if (std::abs(a_cmd_all[j] - last_acc_[j]) > 16.0 * j_soft * dt + 1e-3) {
-        out.actual = std::abs(a_cmd_all[j] - last_acc_[j]);
-        out.limit = 16.0 * j_soft * dt + 1e-3;
+      const double da = std::abs(out.acceleration - last_acc_[j]);
+      const double da_limit = 16.0 * j_soft * intervals.jerk + 1e-3;
+      if (da > da_limit) {
+        out.actual = da;
+        out.limit = da_limit;
         return reject("safety_jerk");
       }
     }
@@ -233,13 +248,16 @@ SafetyDecision SafetySupervisor::check(const SafetySupervisorInput& in,
 void SafetySupervisor::note_sent(const Vec18& q, double send_s,
                                   double nominal_dt) {
   if (!q.allFinite()) return;
-  const double dt = (send_s > 0.0 && t_last_send_s_ > 0.0)
-                        ? std::max(send_s - t_last_send_s_, 1e-4)
-                        : std::max(nominal_dt, 1e-4);
-  const Vec18 vel = has_last_send_ ? Vec18((q - q_last_send_) / dt)
+  const auto intervals = derivative_intervals(send_s, nominal_dt);
+  const Vec18 vel = has_last_send_ ? Vec18((q - q_last_send_) / intervals.step)
                                   : Vec18::Zero();
-  const Vec18 acc = has_vel_ ? Vec18((vel - last_vel_) / dt)
-                            : Vec18::Zero();
+  const Vec18 acc = has_vel_
+      ? Vec18((vel - last_vel_) / intervals.acceleration)
+      : Vec18::Zero();
+  if (has_last_send_) {
+    previous_interval_s_ = last_interval_s_;
+    last_interval_s_ = intervals.step;
+  }
   last_safe_ = q;
   has_safe_ = true;
   if (has_vel_) {

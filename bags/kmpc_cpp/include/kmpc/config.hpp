@@ -2,6 +2,7 @@
 // 对应 Python kmpc/limits.py + kmpc_params.yaml。
 // yaml 只在 Config 读一次；运行期只读。对照 09-04 数值表与开发方案 §3。
 
+#include <array>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -91,10 +92,46 @@ struct KmpcParams {
   double cmd_reset_rad = 0.15;
 };
 
+struct CapsuleGeom {
+  std::string name;
+  std::string link;
+  std::array<double, 3> p0{{0.0, 0.0, 0.0}};
+  std::array<double, 3> p1{{0.0, 0.0, 0.0}};
+  double radius = 0.0;
+};
+
+struct CollisionPair {
+  int ia = 0;
+  int ib = 0;
+};
+
+// |q7| <= q7_max - k*|q6|。J6 折进前臂时收紧 J7。单位弧度。
+struct WristFoldSpec {
+  bool enable = false;
+  double q7_max = 1.309;
+  double k = 0.60;
+  double d_influence = 0.15;
+  double xi = 1.5;
+  double max_sep = 0.01;
+};
+
+struct CollisionSpec {
+  bool enable = false;
+  double d_stop = 0.03;
+  double d_influence = 0.10;
+  double xi = 0.20;
+  double max_sep = 0.004;
+  std::vector<CapsuleGeom> capsules;
+  std::vector<CollisionPair> pairs;
+  WristFoldSpec wrist;
+};
+
 struct Config {
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
   JointVelocityLimits limits;
   KmpcParams params;
+  CollisionSpec collision;
+  std::string collision_file;
 
   static Config load(const std::string& joint_limits_yaml,
                      const std::string& kmpc_params_yaml);

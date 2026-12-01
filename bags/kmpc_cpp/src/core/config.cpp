@@ -3,6 +3,8 @@
 #include "kmpc/config.hpp"
 
 #include <cmath>
+#include <fstream>
+#include <unordered_map>
 #include <vector>
 
 #include <yaml-cpp/yaml.h>
@@ -185,6 +187,124 @@ KmpcParams load_params(const std::string& path) {
   return out;
 }
 
+std::array<double, 3> read_vec3(const YAML::Node& node, const std::string& what) {
+  if (!node || !node.IsSequence() || node.size() != 3) {
+    throw ConfigError(what + " must be 3 numbers");
+  }
+  std::array<double, 3> v{{node[0].as<double>(), node[1].as<double>(),
+                           node[2].as<double>()}};
+  for (double x : v) {
+    if (!std::isfinite(x)) {
+      throw ConfigError(what + " must be finite");
+    }
+  }
+  return v;
+}
+
+std::string sibling_yaml(const std::string& base_yaml,
+                         const char* filename) {
+  const auto slash = base_yaml.rfind('/');
+  if (slash == std::string::npos) {
+    return std::string(filename);
+  }
+  return base_yaml.substr(0, slash + 1) + filename;
+}
+
+CollisionSpec load_collision(const std::string& path) {
+  const YAML::Node root = YAML::LoadFile(path);
+  CollisionSpec spec;
+  spec.enable = req_bool(root, "enable", true);
+  if (!root["d_stop"] || !root["d_influence"] || !root["xi"] || !root["max_sep"]) {
+    throw ConfigError("self_collision.yaml needs d_stop, d_influence, xi, max_sep");
+  }
+  spec.d_stop = root["d_stop"].as<double>();
+  spec.d_influence = root["d_influence"].as<double>();
+  spec.xi = root["xi"].as<double>();
+  spec.max_sep = root["max_sep"].as<double>();
+  if (!std::isfinite(spec.d_stop) || spec.d_stop < 0.0) {
+    throw ConfigError("d_stop must be >= 0 m");
+  }
+  if (!std::isfinite(spec.d_influence) || spec.d_influence <= spec.d_stop) {
+    throw ConfigError("d_influence must be > d_stop");
+  }
+  if (!std::isfinite(spec.xi) || spec.xi <= 0.0) {
+    throw ConfigError("xi must be > 0 m/s");
+  }
+  if (!std::isfinite(spec.max_sep) || spec.max_sep <= 0.0) {
+    throw ConfigError("max_sep must be > 0 m");
+  }
+  if (!root["capsules"] || !root["capsules"].IsSequence() ||
+      root["capsules"].size() == 0) {
+    throw ConfigError("self_collision.yaml needs capsules");
+  }
+  std::unordered_map<std::string, int> index;
+  for (const auto& node : root["capsules"]) {
+    CapsuleGeom cap;
+    if (!node["name"] || !node["link"] || !node["radius"]) {
+      throw ConfigError("capsule needs name, link, radius");
+    }
+    cap.name = node["name"].as<std::string>();
+    cap.link = node["link"].as<std::string>();
+    cap.p0 = read_vec3(node["p0"], cap.name + ".p0");
+    cap.p1 = read_vec3(node["p1"], cap.name + ".p1");
+    cap.radius = node["radius"].as<double>();
+    if (cap.name.empty() || cap.link.empty()) {
+      throw ConfigError("capsule name and link must be non-empty");
+    }
+    if (!std::isfinite(cap.radius) || cap.radius <= 0.0) {
+      throw ConfigError(cap.name + " radius must be > 0");
+    }
+    if (index.count(cap.name) != 0) {
+      throw ConfigError("duplicate capsule " + cap.name);
+    }
+    index.emplace(cap.name, static_cast<int>(spec.capsules.size()));
+    spec.capsules.push_back(cap);
+  }
+  if (!root["pairs"] || !root["pairs"].IsSequence() || root["pairs"].size() == 0) {
+    throw ConfigError("self_collision.yaml needs pairs");
+  }
+  if (static_cast<int>(root["pairs"].size()) > kCollisionRows) {
+    throw ConfigError("self_collision pairs exceed " + std::to_string(kCollisionRows));
+  }
+  for (const auto& node : root["pairs"]) {
+    if (!node.IsSequence() || node.size() != 2) {
+      throw ConfigError("each pair must be [name, name]");
+    }
+    const std::string a = node[0].as<std::string>();
+    const std::string b = node[1].as<std::string>();
+    const auto ia = index.find(a);
+    const auto ib = index.find(b);
+    if (ia == index.end() || ib == index.end()) {
+      throw ConfigError("pair uses unknown capsule " + a + " / " + b);
+    }
+    if (ia->second == ib->second) {
+      throw ConfigError("pair " + a + " is the same capsule twice");
+    }
+    for (const CollisionPair& prev : spec.pairs) {
+      const bool same =
+          (prev.ia == ia->second && prev.ib == ib->second) ||
+          (prev.ia == ib->second && prev.ib == ia->second);
+      if (same) {
+        throw ConfigError("duplicate pair " + a + " / " + b);
+      }
+    }
+    CollisionPair pair;
+    pair.ia = ia->second;
+    pair.ib = ib->second;
+    spec.pairs.push_back(pair);
+  }
+  if (root["wrist_fold"]) {
+    const YAML::Node w = root["wrist_fold"];
+    spec.wrist.enable = req_bool(w, "enable", true);
+    spec.wrist.q7_max = req_double(w, "q7_max", spec.wrist.q7_max);
+    spec.wrist.k = req_double(w, "k", spec.wrist.k);
+    spec.wrist.d_influence = req_double(w, "d_influence", spec.wrist.d_influence);
+    spec.wrist.xi = req_double(w, "xi", spec.wrist.xi);
+    spec.wrist.max_sep = req_double(w, "max_sep", spec.wrist.max_sep);
+  }
+  return spec;
+}
+
 }  // namespace
 
 Config Config::load(const std::string& joint_limits_yaml,
@@ -192,6 +312,12 @@ Config Config::load(const std::string& joint_limits_yaml,
   Config cfg;
   cfg.limits = load_limits(joint_limits_yaml);
   cfg.params = load_params(kmpc_params_yaml);
+  const std::string collision_path =
+      sibling_yaml(joint_limits_yaml, "self_collision.yaml");
+  if (std::ifstream(collision_path).good()) {
+    cfg.collision = load_collision(collision_path);
+    cfg.collision_file = collision_path;
+  }
   return cfg;
 }
 

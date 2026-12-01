@@ -19,6 +19,7 @@ import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Bool, Float64MultiArray, String
+from xoip_ros2.msg import RobotStateCollection
 
 JOINT_NAMES: List[str] = [
     'Chassis_Y_Joint1',
@@ -42,6 +43,25 @@ JOINT_NAMES: List[str] = [
 ]
 N = 18
 RAD2DEG = 180.0 / math.pi
+DEG2RAD = math.pi / 180.0
+ROBOT_SLICE = {1: (4, 11), 2: (11, 18), 3: (0, 4)}
+
+
+def _q18_from_collection(msg) -> Optional[List[float]]:
+    q = [float('nan')] * N
+    hit = 0
+    for robot in msg.robots:
+        sl = ROBOT_SLICE.get(int(robot.robot_id))
+        if sl is None:
+            continue
+        begin, end = sl
+        n = min(end - begin, len(robot.joint_position))
+        for i in range(n):
+            deg = float(robot.joint_position[i])
+            if math.isfinite(deg):
+                q[begin + i] = deg * DEG2RAD
+                hit += 1
+    return q if hit else None
 
 
 def _named18(msg: JointState) -> Optional[List[float]]:
@@ -89,7 +109,8 @@ class JitterRecorder(Node):
             header += [f'{name}_meas', f'{name}_cmd', f'{name}_err', f'{name}_dq']
         header += ['err_inf_deg', 'dq_sign_flips_cum', 'js_stamp_s', 'cmd_stamp_s']
         self._w.writerow(header)
-        self.create_subscription(JointState, '/joint_states', self._on_js, 20)
+        self.create_subscription(
+            RobotStateCollection, '/joint_states_collection', self._on_js, 20)
         self.create_subscription(JointState, '/kmpc/debug/q', self._on_cmd, 20)
         self.create_subscription(Float64MultiArray, '/kmpc/debug/dq', self._on_dq, 20)
         self.create_subscription(String, '/kmpc/status', self._on_status, 10)
@@ -98,8 +119,8 @@ class JitterRecorder(Node):
         self.create_timer(1.0, self._heartbeat)
         self.get_logger().info(f'recording → {path}  (enable the robot in another terminal)')
 
-    def _on_js(self, msg: JointState) -> None:
-        q = _named18(msg)
+    def _on_js(self, msg: RobotStateCollection) -> None:
+        q = _q18_from_collection(msg)
         if q is not None:
             self._meas = q
             self._meas_stamp = _stamp_s(msg)
@@ -151,7 +172,7 @@ class JitterRecorder(Node):
 
     def _heartbeat(self) -> None:
         if self._meas is None:
-            self.get_logger().warn('waiting for /joint_states')
+            self.get_logger().warn('waiting for /joint_states_collection')
             return
         cmd_ok = self._cmd is not None
         err = 0.0
@@ -182,7 +203,7 @@ def main() -> None:
     with open(note, 'w', encoding='utf-8') as f:
         f.write(
             'Start this first, then enable in another window.\n'
-            'Ctrl+C stops. jitter.csv: meas=joint_states, cmd=/kmpc/debug/q.\n'
+            'Ctrl+C stops. jitter.csv: meas=/joint_states_collection (deg→rad), cmd=/kmpc/debug/q.\n'
             'err_inf_deg = max |meas-cmd| that tick. dq_sign_flips_cum counts '
             'per-joint dq sign changes (shake proxy).\n'
             'js_stamp_s/cmd_stamp_s = header stamps of latest meas/cmd message\n'

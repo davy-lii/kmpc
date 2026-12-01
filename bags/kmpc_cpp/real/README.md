@@ -2,7 +2,7 @@
 
 没有 `robot_tf_sim`。Thor 容器、上传包、上电顺序：[`Thor部署/真机Thor部署注意事项.md`](../../Thor部署/真机Thor部署注意事项.md)。驱动 yaml 250 Hz 配套：[`Thor部署/华成驱动yaml配套.md`](../../Thor部署/华成驱动yaml配套.md)。
 
-机器人（或驱动）发 `/joint_states`（弧度、URDF 名）。`kmpc_node` 读同一份 `/joint_states`，规划仍 50 Hz。
+`kmpc_node` 订 `/joint_states_collection`（`xoip_ros2/RobotStateCollection`）。`joint_position` 是度，按 `robot_id` 1 右臂、2 左臂、3 腰，下标与 `joint_map.yaml` 一致，进核前换成弧度。头（`robot_id` 4）不进 18 轴。规划仍 50 Hz。驱动若仍发 `/joint_states`，控制器不再订它。
 
 每个 `kmpc` 终端先：
 
@@ -49,7 +49,7 @@ ros2 param get /xoip_robot_node stream_control_rate
 # Thor：只跑控制器（默认已经不起 RViz）
 ros2 launch kmpc_cpp kmpc_cpp_real.launch.py
 
-# 笔记本：只看 /joint_states，不起控制器
+# 笔记本：只看驱动仍在发的 /joint_states，不起控制器
 ros2 launch kmpc_cpp kmpc_cpp_viz.launch.py
 ```
 

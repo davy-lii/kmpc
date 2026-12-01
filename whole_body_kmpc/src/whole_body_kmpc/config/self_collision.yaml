@@ -1,0 +1,75 @@
+# 自碰胶囊。和 joint_limits.yaml 放在同一目录，kmpc_node 启动时一起读。
+# 改完要重启节点。规划/认证/发送侧查询，不进 Hessian。
+#
+# 距离单位是米。
+#   d_stop       低于它必须拒绝或保护停
+#   d_influence  大于它不加局部减速
+#   xi           参考接近速度尺度（米/秒），用于停距估算
+#   max_sep      已经贴上时每拍最多分开这么多米
+# pairs 最多 12 对。相邻连杆不要写。
+enable: true
+d_stop: 0.03
+d_influence: 0.10
+xi: 0.20
+max_sep: 0.004
+
+capsules:
+  - name: torso
+    link: Body_Link
+    p0: [0.02, 0.0, 0.06]
+    p1: [0.02, 0.0, 0.40]
+    radius: 0.155
+  - name: head
+    link: Head_Y_Link02
+    p0: [0.02, -0.02, 0.00]
+    p1: [0.02, -0.02, 0.10]
+    radius: 0.08
+  - name: l_forearm
+    link: LeftArm_Z_Link5
+    p0: [0.0, 0.0, -0.015]
+    p1: [0.0, 0.0, -0.175]
+    radius: 0.050
+  - name: l_wrist
+    link: LeftArm_Z_Link6
+    p0: [0.0, 0.0, -0.025]
+    p1: [0.0, 0.0, 0.025]
+    radius: 0.040
+  - name: l_hand
+    link: LeftArm_Z_Link7
+    p0: [0.0, -0.02, 0.0]
+    p1: [0.0, -0.20, 0.0]
+    radius: 0.090
+  - name: r_forearm
+    link: RightArm_Z_Link5
+    p0: [0.0, 0.0, -0.015]
+    p1: [0.0, 0.0, -0.175]
+    radius: 0.050
+  - name: r_wrist
+    link: RightArm_Z_Link6
+    p0: [0.0, 0.0, -0.025]
+    p1: [0.0, 0.0, 0.025]
+    radius: 0.040
+  - name: r_hand
+    link: RightArm_Z_Link7
+    p0: [0.0, -0.02, 0.0]
+    p1: [0.0, -0.20, 0.0]
+    radius: 0.090
+
+wrist_fold:
+  enable: true
+  q7_max: 1.309
+  k: 0.60
+  d_influence: 0.15
+  xi: 1.5
+  max_sep: 0.01
+
+pairs:
+  - [l_forearm, torso]
+  - [l_wrist, torso]
+  - [l_hand, torso]
+  - [l_hand, head]
+  - [r_forearm, torso]
+  - [r_wrist, torso]
+  - [r_hand, torso]
+  - [r_hand, head]
+  - [l_hand, r_hand]

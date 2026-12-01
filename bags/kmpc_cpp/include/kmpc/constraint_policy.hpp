@@ -180,6 +180,11 @@ inline MotionConstraintPolicy policy_from_config(const Config& cfg,
   policy.yaw_limited = policy.yaw_abs_max_rad > 1e-6;
   policy.a_max_calibrated = false;
   policy.j_max_calibrated = false;
+  if (cfg.collision.enable && !cfg.collision.pairs.empty()) {
+    policy.collision_coverage = "capsule_pairs_enforce";
+  } else {
+    policy.collision_coverage = "NOT_AVAILABLE";
+  }
   return policy;
 }
 

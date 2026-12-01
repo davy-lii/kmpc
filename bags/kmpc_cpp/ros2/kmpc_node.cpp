@@ -31,6 +31,7 @@
 #include <kmpc_msgs/msg/motion_sequence.hpp>
 #include <kmpc_msgs/msg/motion_stage.hpp>
 #include <kmpc_msgs/msg/stage_ack.hpp>
+#include "kmpc/collision_send_gate.hpp"
 #include "kmpc/trajectory_package.hpp"
 #include "kmpc/v2_execution_state.hpp"
 #include <rclcpp/rclcpp.hpp>
@@ -61,6 +62,7 @@
 #include "kmpc/types.hpp"
 #include "kmpc/upper_planner.hpp"
 #include "kmpc/v2_submit_gate.hpp"
+#include "kmpc/v2_worker_identity.hpp"
 #include "kmpc/whole_body_guards.hpp"
 #include "kmpc_declared_params.hpp"
 #include "node_cache.hpp"
@@ -70,6 +72,7 @@
 #ifdef KMPC_HAVE_XOIP
 #include <xoip_ros2/msg/joint_servo_target.hpp>
 #include <xoip_ros2/msg/multi_joint_servo_command.hpp>
+#include <xoip_ros2/msg/robot_state_collection.hpp>
 #include <xoip_ros2/msg/stream_status.hpp>
 #include <xoip_ros2/srv/clear_route.hpp>
 #endif
@@ -160,6 +163,8 @@ const char* geometry_name(kmpc::TaskGeometry g) {
       return "PTP";
     case kmpc::TaskGeometry::FollowCurve:
       return "FOLLOW_CURVE";
+    case kmpc::TaskGeometry::Waypoint:
+      return "WAYPOINT";
     case kmpc::TaskGeometry::Lin:
     default:
       return "LIN";
@@ -196,8 +201,11 @@ std::optional<kmpc::MotionTask> motion_task_from_sequence(
     st.has_orientation = ms.constrain_orientation;
     st.position_tol_m = ms.position_tol_m;
     st.orientation_tol_rad = ms.orientation_tol_rad;
-    st.stop = ms.stop_at_end ? kmpc::StageStop::StopRequired
-                             : kmpc::StageStop::Continuous;
+    // An independent command finishes at rest. Only internal stages
+    // can continue directly onto the next part of the same path.
+    st.stop = (ms.stop_at_end || i + 1 == msg.stages.size())
+                  ? kmpc::StageStop::StopRequired
+                  : kmpc::StageStop::Continuous;
     st.wait_for_external_ack = ms.wait_for_external_ack;
     st.stage_id = ms.stage_id != 0u ? ms.stage_id : static_cast<uint32_t>(i);
     task.stages.push_back(st);
@@ -479,9 +487,23 @@ class KmpcNode : public rclcpp::Node {
 #endif
 
     using std::placeholders::_1;
+#ifdef KMPC_HAVE_XOIP
+    joint_feedback_topic_ =
+        str_or("joint_states_topic", "/joint_states_collection");
+    joint_sub_ = create_subscription<xoip_ros2::msg::RobotStateCollection>(
+        joint_feedback_topic_, 10,
+        std::bind(&KmpcNode::on_joint_collection, this, _1));
+    RCLCPP_INFO(get_logger(),
+                "joint feedback %s type=xoip_ros2/RobotStateCollection",
+                joint_feedback_topic_.c_str());
+#else
+    joint_feedback_topic_ = str_or("joint_states_topic", "/joint_states");
     joint_sub_ = create_subscription<sensor_msgs::msg::JointState>(
-        str_or("joint_states_topic", "/joint_states"), 10,
+        joint_feedback_topic_, 10,
         std::bind(&KmpcNode::on_joint_states, this, _1));
+    RCLCPP_INFO(get_logger(), "joint feedback %s type=sensor_msgs/JointState",
+                joint_feedback_topic_.c_str());
+#endif
     alarm_sub_ = create_subscription<std_msgs::msg::String>(
         "/xoip/system/alarm", 10,
         [this](std_msgs::msg::String::ConstSharedPtr msg) { on_alarm(msg->data); });
@@ -555,6 +577,15 @@ class KmpcNode : public rclcpp::Node {
       const uint64_t generation=uint64_t(msg->header.stamp.sec)*1000000000ULL+msg->header.stamp.nanosec;
       if(generation==0 || msg->header.stamp.nanosec>=1000000000U) return;
       if(msg->poses.empty()) {
+        if (use_v2_chain_) {
+          if (v2_clear_matched_segment(left, generation)) {
+            return;
+          }
+          if (task_->clear_segment(left, generation)) {
+            return;
+          }
+          return;
+        }
         if(task_->clear_segment(left,generation)) {
           tracker_->reset();
           publish_arrived(false);
@@ -580,6 +611,9 @@ class KmpcNode : public rclcpp::Node {
       }
       tracker_->clear_arrived(); publish_arrived(false);
       if (use_v2_chain_) {
+        v2_task_cleared_ = false;
+        v2_reported_arrived_ = false;
+        v2_status_generation_ = generation;
         v2_request_plan_ = true;
       }
     };
@@ -594,15 +628,18 @@ class KmpcNode : public rclcpp::Node {
           if (!follower_) {
             return;
           }
-          const auto q_opt = state_->read();
-          const kmpc::Vec18 q =
-              q_opt && q_opt->allFinite() ? *q_opt : kmpc::Vec18::Zero();
           std::string why;
-          const double meas_stamp =
-              v2_meas_valid_ ? (v2_meas_source_stamp_s_ > 0.0
-                                    ? v2_meas_source_stamp_s_
-                                    : v2_meas_stamp_s_)
-                             : std::numeric_limits<double>::quiet_NaN();
+          kmpc::Vec18 q = kmpc::Vec18::Constant(
+              std::numeric_limits<double>::quiet_NaN());
+          double meas_stamp = std::numeric_limits<double>::quiet_NaN();
+          {
+            std::lock_guard<std::mutex> lock(stream_mu_);
+            if (v2_meas_valid_) {
+              q = v2_meas_q_;
+              meas_stamp = v2_meas_has_source_ ? v2_meas_source_stamp_s_
+                                               : v2_meas_stamp_s_;
+            }
+          }
           if (!follower_->on_stage_ack(msg->generation, msg->stage_id,
                                        msg->success, q, &why, meas_stamp,
                                        now().seconds())) {
@@ -655,6 +692,9 @@ class KmpcNode : public rclcpp::Node {
                 static_cast<unsigned long long>(
                     kmpc::motion_task_digest(*task)),
                 task->stages.size());
+            v2_task_cleared_ = false;
+            v2_reported_arrived_ = false;
+            v2_status_generation_ = task->generation;
             v2_request_plan_ = true;
           }
         });
@@ -674,6 +714,9 @@ class KmpcNode : public rclcpp::Node {
           }
           v2_request_plan_ = false;
           v2_gate_.clear();
+          v2_status_generation_ = 0;
+          v2_task_cleared_ = false;
+          v2_reported_arrived_ = false;
           v2_pending_plan_valid_ = false;
           v2_pending_identity_ok_ = false;
           v2_adopt_waiting_ = false;
@@ -849,6 +892,76 @@ class KmpcNode : public rclcpp::Node {
     return static_cast<int>(get_parameter(name).as_int());
   }
 
+  void note_measured_q(const kmpc::Vec18& q,
+                       const std::vector<std::string>& missing, bool has_stamp,
+                       int32_t stamp_sec, uint32_t stamp_nsec) {
+    state_->on_q(q, missing, has_stamp, stamp_sec, stamp_nsec);
+    const double source_s =
+        static_cast<double>(stamp_sec) + 1e-9 * static_cast<double>(stamp_nsec);
+    {
+      // Real measurement cache for 250 Hz SafetySupervisor (never use cmd).
+      std::lock_guard<std::mutex> lock(stream_mu_);
+      v2_meas_q_ = q;
+      // Receive = node ROS now. Source = header only when present — never
+      // copy receive into source.
+      v2_meas_stamp_s_ = now().seconds();
+      if (has_stamp) {
+        v2_meas_source_stamp_s_ = source_s;
+        v2_meas_has_source_ = true;
+      } else {
+        v2_meas_source_stamp_s_ = std::numeric_limits<double>::quiet_NaN();
+        v2_meas_has_source_ = false;
+      }
+      v2_meas_valid_ = missing.empty() && q.allFinite();
+      if (v2_meas_valid_) {
+        v2_meas_ring_.push(q, v2_meas_stamp_s_,
+                           v2_meas_has_source_ ? v2_meas_source_stamp_s_
+                                               : std::numeric_limits<double>::quiet_NaN());
+      }
+    }
+    if (line_diag_enable_ && tracker_) {
+      tracker_->line_diag_push_feedback(q, has_stamp ? source_s : -1.0);
+    }
+    if (!missing.empty()) {
+      // Incomplete feedback must not form a valid 18-axis V2 measurement
+      // (v2_meas_valid_=false above).
+      std::string names;
+      for (std::size_t i = 0; i < missing.size() && i < 6; ++i) {
+        if (i) names += ",";
+        names += missing[i];
+      }
+      if (missing.size() > 6) names += ",...";
+      RCLCPP_WARN_THROTTLE(
+          get_logger(), *get_clock(), 5000,
+          "%s missing %zu MPC joints [%s] (v2_meas rejected)",
+          joint_feedback_topic_.c_str(), missing.size(), names.c_str());
+    }
+  }
+
+#ifdef KMPC_HAVE_XOIP
+  void on_joint_collection(
+      xoip_ros2::msg::RobotStateCollection::ConstSharedPtr msg) {
+    std::vector<kmpc::CollectionRobotDeg> robots;
+    robots.reserve(msg->robots.size());
+    for (const auto& robot : msg->robots) {
+      kmpc::CollectionRobotDeg row;
+      row.robot_id = static_cast<int>(robot.robot_id);
+      row.position_deg =
+          robot.joint_position.empty() ? nullptr : robot.joint_position.data();
+      row.count = static_cast<int>(robot.joint_position.size());
+      robots.push_back(row);
+    }
+    kmpc::Vec18 q = kmpc::Vec18::Zero();
+    std::vector<std::string> missing;
+    kmpc::q_from_collection_degrees(robots.empty() ? nullptr : robots.data(),
+                                    static_cast<int>(robots.size()), q,
+                                    missing);
+    const bool has_stamp =
+        msg->header.stamp.sec != 0 || msg->header.stamp.nanosec != 0;
+    note_measured_q(q, missing, has_stamp, msg->header.stamp.sec,
+                    msg->header.stamp.nanosec);
+  }
+#else
   void on_joint_states(sensor_msgs::msg::JointState::ConstSharedPtr msg) {
     std::unordered_map<std::string, double> named;
     const std::size_t n = std::min(msg->name.size(), msg->position.size());
@@ -865,52 +978,10 @@ class KmpcNode : public rclcpp::Node {
     }
     const bool has_stamp =
         msg->header.stamp.sec != 0 || msg->header.stamp.nanosec != 0;
-    state_->on_q(q, missing, has_stamp, msg->header.stamp.sec,
-                 msg->header.stamp.nanosec);
-    {
-      // Real measurement cache for 250 Hz SafetySupervisor (never use cmd).
-      std::lock_guard<std::mutex> lock(stream_mu_);
-      v2_meas_q_ = q;
-      // Receive = node ROS now. Collection = header only when present — never
-      // copy receive into source.
-      v2_meas_stamp_s_ = now().seconds();
-      if (has_stamp) {
-        v2_meas_source_stamp_s_ =
-            static_cast<double>(msg->header.stamp.sec) +
-            1e-9 * static_cast<double>(msg->header.stamp.nanosec);
-        v2_meas_has_source_ = true;
-      } else {
-        v2_meas_source_stamp_s_ = std::numeric_limits<double>::quiet_NaN();
-        v2_meas_has_source_ = false;
-      }
-      v2_meas_valid_ = missing.empty() && q.allFinite();
-      if (v2_meas_valid_) {
-        v2_meas_ring_.push(q, v2_meas_stamp_s_,
-                           v2_meas_has_source_ ? v2_meas_source_stamp_s_
-                                               : std::numeric_limits<double>::quiet_NaN());
-      }
-    }
-    if (line_diag_enable_ && tracker_) {
-      tracker_->line_diag_push_feedback(
-          q, has_stamp ? (static_cast<double>(msg->header.stamp.sec) +
-                          1e-9 * static_cast<double>(msg->header.stamp.nanosec))
-                       : -1.0);
-    }
-    if (!missing.empty()) {
-      // Incomplete joint_states must not form a valid 18-axis V2 measurement
-      // (v2_meas_valid_=false above). Log names + age of last complete set.
-      std::string names;
-      for (std::size_t i = 0; i < missing.size() && i < 6; ++i) {
-        if (i) names += ",";
-        names += missing[i];
-      }
-      if (missing.size() > 6) names += ",...";
-      RCLCPP_WARN_THROTTLE(
-          get_logger(), *get_clock(), 5000,
-          "/joint_states missing %zu MPC joints [%s] (v2_meas rejected)",
-          missing.size(), names.c_str());
-    }
+    note_measured_q(q, missing, has_stamp, msg->header.stamp.sec,
+                    msg->header.stamp.nanosec);
   }
+#endif
 
   kmpc::Vec18 q_des_joint(const kmpc::Vec18& q0) {
     kmpc::Vec18 q_des = task_->q_des(q0);
@@ -951,9 +1022,74 @@ class KmpcNode : public rclcpp::Node {
   void latch_v2_fault(const char* reason, const kmpc::Vec18& q_hold) {
     if (!v2_exec_.faulted()) ++v2_safety_rejects_;
     v2_exec_.latch_fault(reason);
+    v2_pending_safety_arrived_ = false;
     stream_enter_hold(q_hold);
     stream_v2_ = false;
     publish_v2_slot_inactive();
+  }
+
+  // Upstream PoseArray clear: same generation only; keeps status gen until replaced.
+  bool v2_clear_matched_segment(bool left, uint64_t generation) {
+    if (!use_v2_chain_ || generation == 0) {
+      return false;
+    }
+    if (!task_->clear_segment(left, generation)) {
+      return false;
+    }
+    const uint64_t active_gen = v2_status_generation_ != 0 ? v2_status_generation_
+                                                          : stream_goal_gen_;
+    if (active_gen != 0 && generation != active_gen) {
+      return false;
+    }
+    v2_reported_arrived_ = false;
+    v2_task_cleared_ = true;
+    v2_pending_safety_arrived_ = false;
+    v2_status_generation_ = generation;
+    v2_request_plan_ = false;
+    v2_pending_plan_valid_ = false;
+    v2_pending_identity_ok_ = false;
+    v2_adopt_waiting_ = false;
+    v2_safety_arrived_.flag.store(false, std::memory_order_release);
+    if (follower_) {
+      follower_->reset();
+    }
+    if (planner_worker_) {
+      planner_worker_->clear_pending_and_result();
+    }
+    v2_gate_.clear();
+    {
+      std::lock_guard<std::mutex> lock(stream_mu_);
+      stream_goal_gen_ = generation;
+      stream_v2_ = false;
+      publish_v2_slot_inactive();
+      if (interpolator_.ready()) {
+        stream_enter_hold(interpolator_.q_ref());
+      } else {
+        stream_clear_modes();
+      }
+    }
+    publish_arrived(false);
+    return true;
+  }
+
+  const char* v2_line_status_token() const {
+    if (v2_exec_.faulted() ||
+        v2_gate_.phase() == kmpc::V2PlanPhase::Failed) {
+      return "stop";
+    }
+    if (stream_v2_) {
+      return "on";
+    }
+    if (v2_gate_.phase() == kmpc::V2PlanPhase::Pending) {
+      return "on";
+    }
+    if (v2_reported_arrived_ || v2_task_cleared_) {
+      return "off";
+    }
+    if (v2_gate_.phase() == kmpc::V2PlanPhase::Active) {
+      return "hold";
+    }
+    return "off";
   }
 
   // Precondition: stream_mu_ held, including publish and history commit.
@@ -1049,7 +1185,8 @@ class KmpcNode : public rclcpp::Node {
         kmpc::Vec18 q_plan;
         const double exec_t = v2_exec_.advance(
             stream_send_stamp_s_, slot.timeline_frozen,
-            slot.barrier_pending && !slot.barrier_released, slot.barrier_t_s);
+            slot.barrier_pending && !slot.barrier_released, slot.barrier_t_s,
+            collision_send_gate_.progress_scale());
         if (slot.timeline_frozen) {
           // Stage barrier / WaitAck: do not advance into the next stage.
           // Approach freeze_q under dq_max*dt — never snap (r55 reverse jump).
@@ -1086,6 +1223,20 @@ class KmpcNode : public rclcpp::Node {
           }
           q_plan = samp.q;
           q_cmd = samp.q;
+          if (cfg_.collision.enable) {
+            collision_send_gate_.update_before_send(
+                *stream_kin_, cfg_.collision, collision_brake_params_,
+                slot.package, t_s, samp.q, samp.dq);
+            if (collision_send_gate_.locked() && !v2_exec_.collision_locked()) {
+              v2_exec_.latch_collision_stop(collision_send_gate_.lock_reason());
+            }
+          }
+          if (v2_exec_.collision_locked()) {
+            latch_v2_fault(v2_exec_.collision_lock_reason(),
+                           safety_supervisor_->last_safe());
+            *q_out = stream_q_hold_;
+            return true;
+          }
           // At an unreleased STOP/ACK barrier time, prefer the certified
           // barrier sample but still step-bound from last send.
           if (slot.barrier_pending && !slot.barrier_released &&
@@ -1147,12 +1298,10 @@ class KmpcNode : public rclcpp::Node {
           if (interpolator_.ready()) {
             interpolator_.set_q_ref(*q_out);
           }
-          if (dec.arrived) {
-            v2_safety_arrived_.generation.store(slot.generation,
-                                                std::memory_order_relaxed);
-            v2_safety_arrived_.path_id.store(slot.path_id,
-                                             std::memory_order_relaxed);
-            v2_safety_arrived_.flag.store(true, std::memory_order_release);
+          if (dec.arrived && !v2_exec_.collision_locked()) {
+            v2_pending_safety_arrived_ = true;
+            v2_pending_safety_arrived_gen_ = slot.generation;
+            v2_pending_safety_arrived_path_ = slot.path_id;
           }
         }
       }
@@ -1297,6 +1446,16 @@ class KmpcNode : public rclcpp::Node {
         // stream_tick_id_ after unlock (50 Hz may have advanced it).
         tick_snap = stream_segment_tick_;
         if (send) seq = publish_stream_recorded(q);
+        if (send && seq != 0 && v2_pending_safety_arrived_) {
+          v2_safety_arrived_.generation.store(v2_pending_safety_arrived_gen_,
+                                              std::memory_order_relaxed);
+          v2_safety_arrived_.path_id.store(v2_pending_safety_arrived_path_,
+                                           std::memory_order_relaxed);
+          v2_safety_arrived_.flag.store(true, std::memory_order_release);
+          v2_pending_safety_arrived_ = false;
+        } else if (send && seq == 0) {
+          v2_pending_safety_arrived_ = false;
+        }
       }
       if (send && seq != 0) {
         if (layer_diag_on_) {
@@ -1914,40 +2073,11 @@ class KmpcNode : public rclcpp::Node {
         q0 = interpolator_.q_ref();
       }
       auto mt_opt = task_->motion_task();
-      kmpc::MotionTask mt;
-      if (mt_opt && mt_opt->generation == target.generation) {
-        mt = *mt_opt;
-      } else {
-        mt.generation = target.generation;
-        mt.left = is_left;
-        kmpc::TaskStage st;
-        // Two-point cascade: prep/tip from explicit legacy_* params.
-        // Single-point PoseArray stays LIN (do not free-path an unknown insert).
-        st.geometry = target.cascade ? legacy_prep_geometry_
-                                     : kmpc::TaskGeometry::Lin;
-        st.position = target.xyz;
-        st.quat = target.quat_xyzw;
-        st.has_orientation =
-            !kmpc::quat_is_identity_xyzw(&target.quat_xyzw);
-        st.stage_id = 0;
-        // Cascade fallback: prep continuous → tip stop. ACK comes only from
-        // MotionSequence (motion_task_from_sequence); never invent auto-ACK.
-        st.stop = target.cascade ? kmpc::StageStop::Continuous
-                                 : kmpc::StageStop::StopRequired;
-        st.wait_for_external_ack = false;
-        mt.stages.push_back(st);
-        if (target.cascade) {
-          kmpc::TaskStage tip;
-          tip.geometry = legacy_tip_geometry_;
-          tip.position = target.cascade->xyz;
-          tip.quat = target.cascade->quat_xyzw;
-          tip.has_orientation = target.cascade->ori_on;
-          tip.stage_id = 1;
-          tip.stop = kmpc::StageStop::StopRequired;
-          tip.wait_for_external_ack = false;
-          mt.stages.push_back(tip);
-        }
-      }
+      kmpc::MotionTask mt = mt_opt && mt_opt->generation == target.generation
+                               ? std::move(*mt_opt)
+                               : kmpc::ros2io::motion_task_from_cartesian(
+                                     is_left, target, legacy_prep_geometry_,
+                                     legacy_tip_geometry_);
       mt.waist_locked = result.command.waist_locked;
       mt.frame = is_left ? std::string(kmpc::kEeFrameLeft)
                          : std::string(kmpc::kEeFrameRight);
@@ -1983,17 +2113,21 @@ class KmpcNode : public rclcpp::Node {
               static_cast<unsigned long long>(mt.generation));
           return;
         }
-        kmpc::Vec18 q_plan = q0;
+        kmpc::RobotState st;
         {
           std::lock_guard<std::mutex> lock(stream_mu_);
-          if (v2_meas_valid_) {
-            q_plan = v2_meas_q_;
-          }
+          st.fresh = v2_meas_valid_;
+          st.q = v2_meas_q_;
         }
-        kmpc::RobotState st;
-        st.q = q_plan;
+        if (!st.fresh) {
+          RCLCPP_WARN_THROTTLE(
+              get_logger(), *get_clock(), 1000,
+              "kmpc v2 submit wait fresh snapshot gen=%llu",
+              static_cast<unsigned long long>(mt.generation));
+          return;
+        }
+        const auto& q_plan = st.q;
         st.dq_known = false;
-        st.fresh = v2_meas_valid_;
         st.timestamp_s = now().seconds();
         if (gate_dec.invalidate_old && follower_) {
           follower_->request_brake();
@@ -2040,8 +2174,9 @@ class KmpcNode : public rclcpp::Node {
                        ? std::to_string(v2_plan_start_.meas_source_s)
                        : "unknown")
                << " meas_src_clock="
-               << (v2_plan_start_.has_meas_source ? "joint_states.header"
-                                                  : "unknown")
+               << (v2_plan_start_.has_meas_source
+                       ? "joint_states_collection.header"
+                       : "unknown")
                << " meas_recv="
                << (v2_plan_start_.has_meas_recv
                        ? std::to_string(v2_plan_start_.meas_recv_s)
@@ -2096,25 +2231,26 @@ class KmpcNode : public rclcpp::Node {
         kmpc::FastPlanResult plan;
         if (planner_worker_->try_take(plan)) {
           const uint64_t plan_digest = plan.task_digest;
-          const bool package_fields_ok =
-              plan.package.task_digest == plan_digest &&
-              plan.package.generation == mt.generation &&
-              plan.package.model_digest != 0 && plan.limits_digest != 0 &&
-              plan.package.samples.size() >= 2;
+          const bool package_fields_ok = kmpc::v2_worker_package_fields_ok(
+              plan, mt.generation);
           const auto take = v2_gate_.on_worker_result(
               req_id, plan.generation, plan_digest, plan.submit_seq, plan.ok,
               package_fields_ok);
           if (!take.adopt) {
+            const std::string identity_detail =
+                kmpc::v2_worker_identity_reject_detail(
+                    plan, req_id, v2_gate_.submitted_seq(), package_fields_ok);
             RCLCPP_ERROR(
                 get_logger(),
                 "kmpc v2 plan reject gen=%llu reason=%s reject=%s seq=%llu "
-                "seed_ms=%.3f sqp_ms=%.3f densify_ms=%.3f time_ms=%.3f "
+                "%s seed_ms=%.3f sqp_ms=%.3f densify_ms=%.3f time_ms=%.3f "
                 "cert_ms=%.3f total_ms=%.3f over_10ms=%d deadline=%d "
-                "cands=%d chosen_seed=%d rejects=%llu digest=%s",
+                "cands=%d chosen_seed=%d rejects=%llu candidate_digest=%s",
                 static_cast<unsigned long long>(mt.generation),
                 plan.ok ? "stale_or_mismatch" : plan.reason.c_str(),
                 take.reject_reason,
                 static_cast<unsigned long long>(plan.submit_seq),
+                identity_detail.c_str(),
                 plan.seed_ik_ms, plan.sqp_ms, plan.densify_ms, plan.time_law_ms,
                 plan.certify_ms, plan.total_ms,
                 (plan.total_ms > kmpc::kPlannerPerfStatMs) ? 1 : 0,
@@ -2292,10 +2428,16 @@ class KmpcNode : public rclcpp::Node {
           stream_v2_q_plan_ = plan.package.start_q;
           stream_v2_q_ref_ = plan.package.start_q;
           stream_v2_claim_arrived_ = false;
+          v2_reported_arrived_ = false;
+          v2_task_cleared_ = false;
+          v2_status_generation_ = plan.package.generation;
           stream_goal_gen_ = plan.package.generation;
           stream_line_gen_ = static_cast<int>(plan.package.path_id);
           v2_exec_.adopt(plan.package.generation, v2_gate_.active().digest,
                          plan.package.path_id, steady_seconds());
+          if (!v2_exec_.collision_locked()) {
+            collision_send_gate_.reset_session();
+          }
           v2_observer_stamp_s_ = steady_seconds();
           V2ExecSlot slot;
           slot.active = true;
@@ -2356,19 +2498,20 @@ class KmpcNode : public rclcpp::Node {
       const double dt = std::max(observer_now - v2_observer_stamp_s_, 1e-4);
       v2_observer_stamp_s_ = observer_now;
       double sender_exec_t = 0.0;
+      kmpc::Vec18 q_meas_step = kmpc::Vec18::Constant(
+          std::numeric_limits<double>::quiet_NaN());
+      double meas_stamp = std::numeric_limits<double>::quiet_NaN();
       {
         std::lock_guard<std::mutex> lock(stream_mu_);
         sender_exec_t = v2_exec_.exec_s();
+        if (v2_meas_valid_) {
+          q_meas_step = v2_meas_q_;
+          meas_stamp = v2_meas_has_source_ ? v2_meas_source_stamp_s_
+                                           : v2_meas_stamp_s_;
+        }
       }
-      const kmpc::Vec18 q_meas_step =
-          (q_meas && q_meas->allFinite()) ? *q_meas : q0;
-      const double meas_stamp =
-          v2_meas_valid_ ? (v2_meas_source_stamp_s_ > 0.0
-                                ? v2_meas_source_stamp_s_
-                                : v2_meas_stamp_s_)
-                         : std::numeric_limits<double>::quiet_NaN();
-      const kmpc::FollowerTick tick =
-          follower_->step(q_meas_step, dt, meas_stamp, now().seconds(), sender_exec_t);
+      const kmpc::FollowerTick tick = follower_->step(
+          q_meas_step, dt, meas_stamp, now().seconds(), sender_exec_t);
       kmpc::Vec18 q_cmd = tick.q_follow;
       kmpc::Vec18 dq = tick.q_follow - q0;
       if (tick.action == kmpc::FollowerAction::ProtectStop) {
@@ -2377,9 +2520,7 @@ class KmpcNode : public rclcpp::Node {
         follower_->hold_at(q_cmd);
         {
           std::lock_guard<std::mutex> lock(stream_mu_);
-          stream_enter_hold(q_cmd);
-          stream_v2_ = false;
-          publish_v2_slot_inactive();
+          latch_v2_fault(tick.reason, q_cmd);
         }
         publish_arrived(false);
         publish_cmd(q_cmd, kmpc::Vec18::Zero(), 0.0, true);
@@ -2453,6 +2594,10 @@ class KmpcNode : public rclcpp::Node {
         if (arrived_gen == v2_gate_.active().generation &&
             arrived_path == v2_gate_.active_path_id()) {
           v2_gate_.note_arrived();
+          {
+            std::lock_guard<std::mutex> lock(stream_mu_);
+            v2_reported_arrived_ = true;
+          }
           publish_arrived(true);
           dq.setZero();
           {
@@ -3270,8 +3415,8 @@ class KmpcNode : public rclcpp::Node {
     ros_bool("require_xoip", true);
     add("stream_topic", stream_topic_name_, "topic", "ros_param", "nonempty",
         !stream_topic_name_.empty());
-    add("joint_states_topic", str_or("joint_states_topic", "/joint_states"), "topic",
-        "ros_param", "nonempty", true);
+    add("joint_states_topic", joint_feedback_topic_, "topic", "ros_param",
+        "nonempty", !joint_feedback_topic_.empty());
     add("layer_diag_path", layer_diag_path_, "path",
         layer_diag_path_.empty() ? "node_default" : "ros_override", "empty_or_writable",
         true);
@@ -3458,9 +3603,21 @@ class KmpcNode : public rclcpp::Node {
     const bool line_done=tracker_->line_holding();
     bool settled=true, recovery_complete=true;
     {std::lock_guard<std::mutex> lock(stream_mu_);recovery_complete=!stream_pitch_recovery_;settled=(!stream_line_ || line_smoother_.speed_inf()<0.002) && recovery_complete;}
-    const bool arrived=tracker_->last_arrived() &&
+    const bool line_arrived=tracker_->last_arrived() &&
         (!tracker_->line_active() || recovery_complete) &&
         (!line_done || (settled && measured && tracker_->line_measured_arrived(*measured)));
+    uint64_t v2_gen = 0;
+    bool v2_arrived = false;
+    {
+      std::lock_guard<std::mutex> lock(stream_mu_);
+      v2_gen = v2_status_generation_ != 0 ? v2_status_generation_
+                                        : stream_goal_gen_;
+      v2_arrived = v2_reported_arrived_;
+    }
+    const kmpc::ArrivalStatus arrival = kmpc::arrival_status(
+        use_v2_chain_, v2_gen, v2_arrived, tracker_->goal_generation(),
+        line_arrived);
+    const bool arrived = arrival.arrived;
     if(measured && line_done) {
       tracker_->maybe_commit_last_line_cache(*measured);
     }
@@ -3491,7 +3648,9 @@ class KmpcNode : public rclcpp::Node {
       // and the 100ms wall timer alone often loses that race.
       schedule_qp_fail_dump();
     }
-    publish_arrived(arbiter_->enabled() && last_use_cart_ && arrived);
+    if (!use_v2_chain_) {
+      publish_arrived(arbiter_->enabled() && last_use_cart_ && arrived);
+    }
     const kmpc::Vec3 com = last_use_cart_ ? tracker_->last_com()
                                          : joint_tracker_->last_com();
     bool sfix = false;
@@ -3527,13 +3686,18 @@ class KmpcNode : public rclcpp::Node {
         " mode=" + task_->mode() +
         " line=" +
         std::string(
-            tracker_->line_holding()
-                ? "hold"
-                : (tracker_->line_active()
-                       ? "on"
-                       : (tracker_->line_refused() ? "stop" : "off"))) +
-        " goal_generation=" + std::to_string(tracker_->goal_generation()) +
-        " segment_active=" + std::to_string(task_->saw_cartesian_target()) +
+            use_v2_chain_
+                ? v2_line_status_token()
+                : (tracker_->line_holding()
+                       ? "hold"
+                       : (tracker_->line_active()
+                              ? "on"
+                              : (tracker_->line_refused() ? "stop" : "off")))) +
+        " goal_generation=" + std::to_string(arrival.goal_generation) +
+        " segment_active=" +
+        std::to_string(use_v2_chain_
+                           ? (task_->saw_cartesian_target() && !v2_task_cleared_)
+                           : task_->saw_cartesian_target()) +
         " frozen=" + std::to_string(tracker_->line_frozen()) +
         " abort=" + std::to_string(tracker_->line_abort_latched()) +
         " reason=" + (tracker_->line_reason().empty()?"none":tracker_->line_reason()) +
@@ -3823,6 +3987,8 @@ class KmpcNode : public rclcpp::Node {
   kmpc::V2SubmitGate v2_gate_{};
   double v2_follow_t0_ = 0.0;
   kmpc::V2ExecutionState v2_exec_;
+  kmpc::CollisionSendGate collision_send_gate_;
+  kmpc::CollisionBrakeParams collision_brake_params_{};
   uint64_t v2_safety_rejects_ = 0;
   double v2_observer_stamp_s_ = 0.0;
   double stream_send_stamp_s_ = 0.0;
@@ -3830,6 +3996,12 @@ class KmpcNode : public rclcpp::Node {
   double v2_publish_lag_ms_ = 0.0;
   bool stream_v2_ = false;
   bool stream_v2_claim_arrived_ = false;
+  bool v2_reported_arrived_ = false;
+  uint64_t v2_status_generation_ = 0;
+  bool v2_task_cleared_ = false;
+  bool v2_pending_safety_arrived_ = false;
+  uint64_t v2_pending_safety_arrived_gen_ = 0;
+  uint32_t v2_pending_safety_arrived_path_ = 0;
   V2SafetyArrived v2_safety_arrived_{};
   kmpc::TrajectoryPackage stream_v2_package_{};
   kmpc::Vec18 stream_v2_q_follow_ = kmpc::Vec18::Zero();
@@ -3964,7 +4136,8 @@ class KmpcNode : public rclcpp::Node {
   rclcpp::TimerBase::SharedPtr stream_timer_;
   rclcpp::TimerBase::SharedPtr layer_diag_timer_;
   rclcpp::TimerBase::SharedPtr qp_fail_dump_timer_;
-  rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_sub_;
+  std::string joint_feedback_topic_;
+  rclcpp::SubscriptionBase::SharedPtr joint_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr alarm_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr enable_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr mode_sub_;

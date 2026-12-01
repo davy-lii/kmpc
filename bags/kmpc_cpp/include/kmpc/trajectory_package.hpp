@@ -33,6 +33,9 @@ struct TimeLawTable {
   std::vector<double> t_s;
   // Optional node rates ds/dt (same length as s). Empty → inferred from t_s/s.
   std::vector<double> ds_dt;
+  // Optional node accelerations. Generated time laws use a C2 quintic
+  // between nodes. Older and synthetic tables can omit this field.
+  std::vector<double> d2s_dt2;
   double duration_s = 0.0;
   bool software_limited = true;
   std::string accel_source = "software_limited";
@@ -116,7 +119,7 @@ inline constexpr double kAdoptStableWaitMaxS = 1.0;
 struct FeedbackSample18 {
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
   Vec18 q = Vec18::Zero();
-  // Collection time from joint_states.header when present; NaN = unknown.
+  // Collection time from /joint_states_collection header when present; NaN = unknown.
   // Never fill this with receive time.
   double source_stamp_s = std::numeric_limits<double>::quiet_NaN();
   // Node receive time on the same clock as now().seconds() (ROS time).
@@ -292,6 +295,11 @@ std::vector<TrajectorySendProbe> trajectory_send_probe_grid(
 
 double time_at_sample_index(const TrajectoryPackage& package,
                             std::size_t sample_index);
+
+// Map densified-path stage_boundaries.sample_index onto send-grid indices for
+// certification that runs on trajectory_send_probe_grid samples.
+std::vector<StageBoundary> stage_boundaries_on_send_grid(
+    const TrajectoryPackage& package, double send_dt = 0.004);
 
 // Rejects a measured start that disagrees with the certified start.
 // Does not write package.samples.front(). A bridge segment is not built here.

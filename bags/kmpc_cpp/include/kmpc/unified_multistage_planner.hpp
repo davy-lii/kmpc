@@ -76,7 +76,9 @@ UnifiedPlanResult plan_unified_multistage(
 FastPlanResult solve_to_verified_package(
     const Kinematics& kin, const WholeBodyGuards& guards,
     const MotionTask& task, const MotionConstraintPolicy& policy,
-    const TrajectoryCostWeights& weights);
+    const TrajectoryCostWeights& weights,
+    double deadline_ms = kPlannerBudgetMs,
+    const CollisionSpec* collision = nullptr);
 
 // Replacing samples.front() is a new curve. This does not rewrite it.
 // False means the caller must drop the package and plan again from q_meas.

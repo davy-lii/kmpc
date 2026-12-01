@@ -95,6 +95,14 @@ class SafetySupervisor {
   bool has_last_send() const { return has_last_send_; }
 
  private:
+  struct DerivativeIntervals {
+    double step;
+    double acceleration;
+    double jerk;
+  };
+
+  DerivativeIntervals derivative_intervals(double send_s, double nominal_dt) const;
+
   const Kinematics& kin_;
   const WholeBodyGuards* guards_;
   MotionConstraintPolicy policy_;
@@ -105,6 +113,8 @@ class SafetySupervisor {
   Vec18 last_vel_ = Vec18::Zero();
   Vec18 last_acc_ = Vec18::Zero();
   double t_last_send_s_ = -1.0;
+  double last_interval_s_ = 0.0;
+  double previous_interval_s_ = 0.0;
   bool has_safe_ = false;
   bool has_last_send_ = false;
   bool has_vel_ = false;

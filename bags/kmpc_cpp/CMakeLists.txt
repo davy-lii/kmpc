@@ -87,6 +87,9 @@ add_library(kmpc_core
   src/core/kinematics.cpp
   src/core/safety.cpp
   src/core/whole_body_guards.cpp
+  src/core/self_collision.cpp
+  src/core/collision_query.cpp
+  src/core/collision_send_gate.cpp
   src/core/joint_space_tracker.cpp
   src/solver/qp_solver.cpp
   src/tracker/cartesian_tracker.cpp
@@ -100,6 +103,8 @@ add_library(kmpc_core
   src/planner/time_parameterizer.cpp
   src/planner/fast_trajectory_optimizer.cpp
   src/planner/unified_multistage_planner.cpp
+  src/planner/segmented_plan.cpp
+  src/planner/z_squat_shape.cpp
   src/planner/planner_worker.cpp
   src/tracker/trajectory_follower.cpp
   src/tracker/safety_supervisor.cpp
@@ -120,6 +125,7 @@ target_compile_definitions(kmpc_core PUBLIC
   KMPC_GOLD_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/gold"
   KMPC_REPLAY_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/replay"
   KMPC_TEST_FIXTURE_Q_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/q_start_sample.yaml"
+  KMPC_GATE0_WITNESS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/gate0_four_paths.data"
 )
 
 function(kmpc_add_test name)
@@ -192,6 +198,10 @@ if(BUILD_TESTING)
   kmpc_add_test(test_hermite_pchip tests/unit/test_hermite_pchip.cpp)
   kmpc_add_test(test_r54_field_quality tests/unit/test_r54_field_quality.cpp)
   kmpc_add_test(test_j4_on_demand tests/unit/test_j4_on_demand.cpp)
+  kmpc_add_test(test_j4_action_direction tests/unit/test_j4_action_direction.cpp)
+  kmpc_add_test(test_self_collision tests/unit/test_self_collision.cpp)
+  kmpc_add_test(test_collision_brake tests/unit/test_collision_brake.cpp)
+  kmpc_add_test(test_collection_q tests/unit/test_collection_q.cpp)
   add_executable(replay_recent tests/replay/replay_recent.cpp)
   target_link_libraries(replay_recent PRIVATE kmpc_core)
   add_executable(probe_field_line tests/replay/probe_field_line.cpp)

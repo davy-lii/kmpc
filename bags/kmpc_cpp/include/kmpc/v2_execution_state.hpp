@@ -19,20 +19,21 @@ class V2ExecutionState {
     exec_s_ = 0.0;
     last_steady_s_ = steady_s;
     fault_.clear();
+    // collision_lock_ intentionally NOT cleared on adopt (方案修订版 §5).
   }
 
   double advance(double steady_s, bool frozen, bool barrier_pending,
-                 double barrier_s) {
+                 double barrier_s, double progress_scale = 1.0) {
     const double elapsed = std::max(0.0, steady_s - last_steady_s_);
     last_steady_s_ = steady_s;
+    const double scale = collision_locked_ ? 0.0 : std::clamp(progress_scale, 0.0, 1.0);
     if (!faulted() && !frozen) {
-      exec_s_ += elapsed;
+      exec_s_ += elapsed * scale;
       if (barrier_pending) exec_s_ = std::min(exec_s_, barrier_s);
     }
     return exec_s_;
   }
 
-  // Also called when nothing was sent: never catch up a disabled/muted gap.
   void pause(double steady_s) { last_steady_s_ = steady_s; }
   void discard_unsent_progress(double previous_exec_s, double steady_s) {
     exec_s_ = previous_exec_s;
@@ -41,6 +42,20 @@ class V2ExecutionState {
   void latch_fault(const char* reason) {
     if (!faulted()) fault_ = reason;
   }
+  void latch_collision_stop(const char* reason) {
+    if (!collision_locked_) {
+      collision_lock_ = reason;
+      collision_locked_ = true;
+    }
+    latch_fault(reason);
+  }
+  void clear_collision_lock() {
+    collision_locked_ = false;
+    collision_lock_.clear();
+  }
+  bool collision_locked() const { return collision_locked_; }
+  const char* collision_lock_reason() const { return collision_lock_.c_str(); }
+
   bool faulted() const { return !fault_.empty(); }
   bool fault_matches(uint64_t generation, uint64_t digest) const {
     return faulted() && generation_ == generation && digest_ == digest;
@@ -57,6 +72,8 @@ class V2ExecutionState {
   double exec_s_ = 0.0;
   double last_steady_s_ = 0.0;
   std::string fault_;
+  bool collision_locked_ = false;
+  std::string collision_lock_;
 };
 
 }  // namespace kmpc

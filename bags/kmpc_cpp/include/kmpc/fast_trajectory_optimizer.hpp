@@ -8,6 +8,7 @@
 
 #include <string>
 
+#include "kmpc/config.hpp"
 #include "kmpc/constraint_policy.hpp"
 #include "kmpc/kinematics.hpp"
 #include "kmpc/motion_task.hpp"
@@ -71,18 +72,39 @@ class FastTrajectoryOptimizer {
  public:
   // guards == nullptr is allowed, but the certificate then cannot pass
   // (CoM reports not_checked), so ok is false by construction.
-  FastTrajectoryOptimizer(const Kinematics& kin, const WholeBodyGuards* guards)
-      : kin_(kin), guards_(guards) {}
+  FastTrajectoryOptimizer(const Kinematics& kin, const WholeBodyGuards* guards,
+                          const CollisionSpec* collision = nullptr)
+      : kin_(kin), guards_(guards), collision_(collision) {}
 
-  // deadline_ms <= 0 means no wall-clock deadline.
+  // deadline_ms == 0 is an exhausted budget and returns immediately.
+  // deadline_ms < 0 means no wall-clock deadline.
   FastPlanResult plan(const MotionTask& task, const RobotState& state,
                       const MotionConstraintPolicy& policy,
                       const TrajectoryCostWeights& weights,
                       double deadline_ms) const;
 
+  // Single V2Solver pass (no PREP/LIN segmented dispatch).
+  FastPlanResult plan_monolithic(
+      const MotionTask& task, const RobotState& state,
+      const MotionConstraintPolicy& policy,
+      const TrajectoryCostWeights& weights, double deadline_ms) const;
+
+  // Knots + densify only. Samples and stage boundaries are filled; time law
+  // and 250 Hz certification are left to the caller.
+  FastPlanResult plan_joint_samples(
+      const MotionTask& task, const RobotState& state,
+      const MotionConstraintPolicy& policy,
+      const TrajectoryCostWeights& weights, double deadline_ms) const;
+
  private:
+  FastPlanResult plan_monolithic_with_yaw_search(
+      const MotionTask& task, const RobotState& state,
+      const MotionConstraintPolicy& policy, const TrajectoryCostWeights& weights,
+      double deadline_ms, double yaw_search_rad) const;
+
   const Kinematics& kin_;
   const WholeBodyGuards* guards_;
+  const CollisionSpec* collision_ = nullptr;
 };
 
 }  // namespace kmpc

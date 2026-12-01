@@ -21,6 +21,18 @@ fi
 source "${_KMPC_ENV}" || return 1 2>/dev/null || exit 1
 
 _KMPC_RELEASE="$(cd "$(dirname "${_KMPC_ENV}")" && pwd -P)"
+# 1027 SDK 把 RobotStateCollectionRobot 加了 velocity/torque；交互 echo 必须用这套 IDL。
+# kmpc 容器只挂了 workspaces/kmpc，不能 source integrate 里的 SDK。
+_KMPC_XOIP_1027="${_KMPC_WS}/.deps/xoip_overlay_20261027/xoip_ros2"
+if [[ -d "${_KMPC_XOIP_1027}/share/xoip_ros2" ]]; then
+  export AMENT_PREFIX_PATH="${_KMPC_XOIP_1027}${AMENT_PREFIX_PATH:+:${AMENT_PREFIX_PATH}}"
+  export LD_LIBRARY_PATH="${_KMPC_XOIP_1027}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+  for _KMPC_PY in "${_KMPC_XOIP_1027}"/lib/python*/site-packages "${_KMPC_XOIP_1027}"/lib/python*/dist-packages "${_KMPC_XOIP_1027}"/local/lib/python*/dist-packages; do
+    if [[ -d "${_KMPC_PY}" ]]; then export PYTHONPATH="${_KMPC_PY}${PYTHONPATH:+:${PYTHONPATH}}"; fi
+  done
+  unset _KMPC_PY
+fi
+unset _KMPC_XOIP_1027
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-20}"
 unset ROS_LOCALHOST_ONLY
 export FASTRTPS_DEFAULT_PROFILES_FILE="${FASTRTPS_DEFAULT_PROFILES_FILE:-${_KMPC_RELEASE}/fastdds_wired.xml}"
@@ -32,4 +44,4 @@ fi
 
 echo "[setup_interactive] release=${_KMPC_RELEASE}"
 echo "[setup_interactive] ROS_DOMAIN_ID=${ROS_DOMAIN_ID} FastDDS=${FASTRTPS_DEFAULT_PROFILES_FILE}"
-echo "[setup_interactive] ros2=$(command -v ros2)  — 例: ros2 topic list | head"
+echo "[setup_interactive] xoip_ros2=20261027 ros2=$(command -v ros2)  — 例: ros2 topic echo /joint_states_collection --once"

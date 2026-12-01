@@ -107,8 +107,14 @@ void declare_kmpc_node_params(NodeT& node) {
   node.declare_parameter("stream_debug_q_hz", 50.0);
   node.template declare_parameter<std::string>(
       "stream_topic", "/xoip/robot/multi_joint_servo_cmd");
-  node.template declare_parameter<std::string>("joint_states_topic",
-                                               "/joint_states");
+  node.template declare_parameter<std::string>(
+      "joint_states_topic",
+#ifdef KMPC_HAVE_XOIP
+      "/joint_states_collection"
+#else
+      "/joint_states"
+#endif
+  );
   node.template declare_parameter<std::string>("enable_topic", "/kmpc/enable");
   node.template declare_parameter<std::string>("mode_topic", "/kmpc/mode");
   node.template declare_parameter<std::string>("q_target_topic",

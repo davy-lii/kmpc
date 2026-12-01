@@ -35,6 +35,37 @@ struct CartesianTarget {
 using StageTarget = TaskStage;
 static constexpr std::size_t kMaxMotionStages = 3;
 
+inline MotionTask motion_task_from_cartesian(
+    bool left, const CartesianTarget& target,
+    TaskGeometry prep_geometry = TaskGeometry::Ptp,
+    TaskGeometry tip_geometry = TaskGeometry::Lin) {
+  MotionTask task;
+  task.generation = target.generation;
+  task.left = left;
+  task.frame = target.frame_id;
+
+  TaskStage first;
+  first.geometry = target.cascade ? prep_geometry : TaskGeometry::Lin;
+  first.position = target.xyz;
+  first.quat = target.quat_xyzw;
+  // In the pose topics, identity means no orientation constraint.
+  first.has_orientation = !quat_is_identity_xyzw(&target.quat_xyzw);
+  first.stop = target.cascade ? StageStop::Continuous : StageStop::StopRequired;
+  task.stages.push_back(first);
+
+  if (target.cascade) {
+    TaskStage tip;
+    tip.geometry = tip_geometry;
+    tip.position = target.cascade->xyz;
+    tip.quat = target.cascade->quat_xyzw;
+    tip.has_orientation = target.cascade->ori_on;
+    tip.stage_id = 1;
+    tip.stop = StageStop::StopRequired;
+    task.stages.push_back(tip);
+  }
+  return task;
+}
+
 class CommandArbiter {
  public:
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
@@ -113,7 +144,10 @@ class TaskReceiver {
     mode_=std::string(kModeSingleEe);
     if(left) { left_=t; right_.reset(); } else { right_=t; left_.reset(); }
     saw_cartesian_=true;
-    motion_ = motion_task_from_segment(left, t);
+    motion_ = motion_task_from_cartesian(left, t);
+    if (!t.cascade) {
+      motion_->stages.front().geometry = TaskGeometry::Waypoint;
+    }
     return true;
   }
 
@@ -279,33 +313,6 @@ class TaskReceiver {
   }
 
  private:
-  static MotionTask motion_task_from_segment(bool left, const CartesianTarget& t) {
-    MotionTask mt;
-    mt.generation = t.generation;
-    mt.left = left;
-    mt.frame = t.frame_id;
-    StageTarget s0;
-    // Match kmpc_node legacy two-point defaults: prep=PTP, tip=LIN.
-    // Single-point stays LIN (unknown insert must not free-path).
-    s0.geometry = t.cascade ? TaskGeometry::Ptp : TaskGeometry::Lin;
-    s0.position = t.xyz;
-    s0.quat = t.quat_xyzw;
-    // Legacy PoseArray: identity quat means unconstrained orientation.
-    s0.has_orientation = !quat_is_identity_xyzw(&t.quat_xyzw);
-    s0.stage_id = 0;
-    mt.stages.push_back(s0);
-    if (t.cascade) {
-      StageTarget s1;
-      s1.geometry = TaskGeometry::Lin;
-      s1.position = t.cascade->xyz;
-      s1.quat = t.cascade->quat_xyzw;
-      s1.has_orientation = t.cascade->ori_on;
-      s1.stage_id = 1;
-      mt.stages.push_back(s1);
-    }
-    return mt;
-  }
-
   static CartesianTarget cartesian_from_stages(const MotionTask& task) {
     CartesianTarget cart;
     cart.generation = task.generation;
@@ -475,7 +482,7 @@ class StateAggregator {
     return q_;
   }
 
-  // Local receive age of the last /joint_states sample (steady clock).
+  // Local receive age of the last joint-feedback sample (steady clock).
   double receive_age_s() const {
     std::lock_guard<std::mutex> lock(mu_);
     if (!has_) return -1.0;

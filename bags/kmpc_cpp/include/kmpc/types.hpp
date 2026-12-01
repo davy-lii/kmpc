@@ -3,10 +3,12 @@
 // I/O 边界：核内一律弧度、米；pack_stream 出口才变成度（joint_stream_cmd）。
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include <Eigen/Core>
 
@@ -19,6 +21,9 @@ constexpr int kNQp = 2;  // 决策 (y0, y_{N-1})，禁止把中间点塞进求�
 constexpr int kNx = kNDof * kNQp;  // 36
 // 笛卡尔两端点：俯仰 4 + yaw 4 + CoM 8 = 16。工作墙 CoM 打 y0 与 y_{N-1}。
 constexpr int kMaxIneq = 16;
+// 自碰胶囊对 + 腕折约束行预算（查询/旧 QP 共用）。
+constexpr int kCollisionRows = 12;
+constexpr int kWristRows = 2;
 constexpr double kPi = 3.14159265358979323846;
 
 using Mat36 = Eigen::Matrix<double, kNx, kNx>;
@@ -181,6 +186,50 @@ inline Vec18 q_from_name_map(
     }
   }
   return q;
+}
+
+// One robot in /joint_states_collection. joint_position is controller degrees,
+// ordered like joint_map.yaml (not the generic joint_1 names in the message).
+struct CollectionRobotDeg {
+  int robot_id = 0;
+  const double* position_deg = nullptr;
+  int count = 0;
+};
+
+// Fills q_rad for robot_id 3/1/2 (waist, right, left). Head and unknown ids
+// are ignored. A short or non-finite sample leaves that MPC joint missing.
+inline bool q_from_collection_degrees(const CollectionRobotDeg* robots,
+                                      int nrobots, Vec18& q_rad,
+                                      std::vector<std::string>& missing) {
+  std::array<bool, kNDof> got{};
+  q_rad.setZero();
+  if (robots == nullptr || nrobots < 0) {
+    nrobots = 0;
+  }
+  for (int r = 0; r < nrobots; ++r) {
+    const Slice sl = robot_id_to_slice(robots[r].robot_id);
+    if (sl.size() <= 0 || robots[r].position_deg == nullptr ||
+        robots[r].count <= 0) {
+      continue;
+    }
+    const int n = robots[r].count < sl.size() ? robots[r].count : sl.size();
+    for (int i = 0; i < n; ++i) {
+      const double deg = robots[r].position_deg[i];
+      if (!std::isfinite(deg)) {
+        continue;
+      }
+      const int idx = sl.begin + i;
+      q_rad[idx] = deg_to_rad(deg);
+      got[static_cast<std::size_t>(idx)] = true;
+    }
+  }
+  missing.clear();
+  for (int i = 0; i < kNDof; ++i) {
+    if (!got[static_cast<std::size_t>(i)]) {
+      missing.emplace_back(kJointNames[static_cast<std::size_t>(i)]);
+    }
+  }
+  return missing.empty() && q_rad.allFinite();
 }
 
 }  // namespace kmpc

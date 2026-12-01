@@ -1,15 +1,19 @@
 #pragma once
 // Multi-stage path + timed trajectory certification.
 
+#include <chrono>
 #include <string>
 
 #include "kmpc/constraint_policy.hpp"
+#include "kmpc/j4_action_direction.hpp"
 #include "kmpc/kinematics.hpp"
 #include "kmpc/motion_task.hpp"
 #include "kmpc/trajectory_package.hpp"
 #include "kmpc/whole_body_guards.hpp"
 
 namespace kmpc {
+
+struct CollisionSpec;
 
 enum class PathCoverage {
   DiscreteSamples = 0,
@@ -23,6 +27,7 @@ struct TrajectoryCertificate {
   bool work_box_ok = false;
   bool yaw_task_ok = true;
   bool j4_stage_mono_ok = true;
+  J4ActionDirectionReport j4_action{};
   bool pitch_ok = false;
   bool com_checked = false;
   bool com_ok = false;
@@ -45,6 +50,9 @@ struct TrajectoryCertificate {
   // "knot_samples" | "hermite_exec" | "" 
   const char* tcp_fault_source = "";
   std::string fault_detail;
+  bool self_collision_checked = false;
+  bool self_collision_ok = true;
+  double self_collision_min_gap_m = 1.0e9;
 };
 
 // guards == nullptr is not a pass. CoM is then "not checked", not "inside".
@@ -54,6 +62,16 @@ TrajectoryCertificate validate_discrete_trajectory(
     const WholeBodyGuards* guards,
     const std::vector<StageBoundary>* stage_boundaries = nullptr);
 
+// Short vertical LIN geometry, independent of the orientation contract.
+bool lin_is_short_vertical(const Vec3& start, const TaskStage& stage);
+
+// Short vertical or straight back LINs with matching start and goal orientation.
+bool lin_holds_tool_orientation(const Vec3& start, const Vec4& start_quat,
+                                const TaskStage& stage);
+
+// PTP approach followed by a short downward LIN at the same tool orientation.
+bool is_vertical_prep_lin_grasp(const MotionTask& task);
+
 // Multi-stage geometry validation on the densified samples.
 // When stage_boundaries is set, each sample is checked against its own stage
 // chord (StageBoundary ranges) instead of the nearest polyline segment.
@@ -61,14 +79,17 @@ TrajectoryCertificate validate_path(
     const MotionTask& task, const JointCurve& samples,
     const MotionConstraintPolicy& policy, const Kinematics& kin,
     const WholeBodyGuards* guards,
-    const std::vector<StageBoundary>* stage_boundaries = nullptr);
+    const std::vector<StageBoundary>* stage_boundaries = nullptr,
+    const CollisionSpec* collision = nullptr);
 
 // Re-check the timed package that execution will interpolate, including
 // Hermite q(t) TCP cross-track on the 250 Hz send grid.
 TrajectoryCertificate validate_actual_q_of_t(
     const TrajectoryPackage& package, const MotionTask& task,
     const MotionConstraintPolicy& policy, const Kinematics& kin,
-    const WholeBodyGuards* guards);
+    const WholeBodyGuards* guards,
+    const CollisionSpec* collision = nullptr,
+    const std::chrono::steady_clock::time_point* deadline = nullptr);
 
 // Sample index → stage for a densified point (endpoint at boundary b stays
 // with the ending stage).

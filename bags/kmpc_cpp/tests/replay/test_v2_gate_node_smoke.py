@@ -7,6 +7,7 @@ submit happens once while waiting. Does not enable hardware streaming.
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 import subprocess
@@ -59,6 +60,16 @@ def main() -> int:
     ] + [f"{side}Arm_Z_Joint{i}" for side in ("Right", "Left") for i in range(1, 8)]
     q = [0.0] * 18
     pub_js = n.create_publisher(JointState, "/joint_states", 10)
+    try:
+        from xoip_ros2.msg import RobotStateCollection, RobotStateCollectionRobot
+    except Exception:
+        RobotStateCollection = None
+        RobotStateCollectionRobot = None
+    pub_col = (
+        n.create_publisher(RobotStateCollection, "/joint_states_collection", 10)
+        if RobotStateCollection is not None
+        else None
+    )
     pub_en = n.create_publisher(Bool, "/kmpc/enable", 10)
     pub_seg = n.create_publisher(PoseArray, "/kmpc/segment_left", 10)
     pub_ms = n.create_publisher(MotionSequence, "/kmpc/motion_sequence", 10)
@@ -74,6 +85,16 @@ def main() -> int:
             js.position = list(q)
             js.header.stamp = n.get_clock().now().to_msg()
             pub_js.publish(js)
+            if pub_col is not None:
+                col = RobotStateCollection()
+                col.header.stamp = js.header.stamp
+                for rid, a, b in ((3, 0, 4), (1, 4, 11), (2, 11, 18)):
+                    robot = RobotStateCollectionRobot()
+                    robot.robot_id = rid
+                    robot.joint_names = [f"joint_{i + 1}" for i in range(b - a)]
+                    robot.joint_position = [math.degrees(q[i]) for i in range(a, b)]
+                    col.robots.append(robot)
+                pub_col.publish(col)
             rclpy.spin_once(n, timeout_sec=0.01)
 
     try:

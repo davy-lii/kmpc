@@ -7,12 +7,17 @@
 
 #include "kmpc/fast_trajectory_optimizer.hpp"
 
+#include "kmpc/j4_action_direction.hpp"
+#include "kmpc/segmented_plan.hpp"
+#include "kmpc/z_squat_shape.hpp"
+
 #include "kmpc/motion_evaluator.hpp"
 #include "kmpc/time_parameterizer.hpp"
 #include "kmpc/tracker_math.hpp"
 #include "kmpc/trajectory_validator.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -134,6 +139,7 @@ struct StageGeom {
   Vec4 qa = Vec4(0, 0, 0, 1);
   Vec4 qb = Vec4(0, 0, 0, 1);
   bool ori = false;
+  bool hold_orientation = false;
   TaskGeometry geo = TaskGeometry::Lin;
   double tol = kDefaultTaskPositionTolM;
   double ori_tol = 0.05;
@@ -155,6 +161,8 @@ struct KnotTarget {
   int stage_index = 0;
   TaskGeometry geometry = TaskGeometry::Lin;
 };
+
+enum class ShortDescentFold { None, Standard, Deeper };
 
 class V2Solver {
  public:
@@ -217,16 +225,23 @@ class V2Solver {
   }
 
   V2Solver(const Kinematics& kin, const WholeBodyGuards* guards,
-           const MotionTask& task, const RobotState& state,
-           const MotionConstraintPolicy& policy,
-           const TrajectoryCostWeights& weights, double deadline_ms)
+           const CollisionSpec* collision, const MotionTask& task,
+           const RobotState& state, const MotionConstraintPolicy& policy,
+           const TrajectoryCostWeights& weights, double deadline_ms,
+           bool samples_only = false, double yaw_search_rad = 0.0,
+           double torso_rise_share = 0.0,
+           const MotionConstraintPolicy* execution_policy = nullptr)
       : kin_(kin),
         guards_(guards),
+        collision_(collision),
         task_(task),
         policy_(policy),
+        execution_policy_(execution_policy ? *execution_policy : policy),
         weights_(weights),
         deadline_ms_(deadline_ms),
-        t0_(std::chrono::steady_clock::now()) {
+        t0_(std::chrono::steady_clock::now()),
+        samples_only_(samples_only),
+        torso_rise_share_(torso_rise_share) {
     q0_ = state.q.allFinite() ? state.q : task.q;
     start_dq_ = state.dq;
     start_dq_known_ = state.dq_known;
@@ -257,12 +272,29 @@ class V2Solver {
     q0_body_x_ = kin_.fk_pos(q0_, "Body_Link").x();
     joint_effective_work_limits(q0_, policy_, work_lo_, work_hi_);
     joint_effective_recovery_limits(q0_, policy_, rec_lo_, rec_hi_);
-  }
-
-  void try_pin_j4_hold() {
-    // J4 always stays in active_; "少动腰" is trajectory_cost j4_twist only.
-    j4_pinned_ = false;
-    j4_hold_probe_ = policy_.yaw_limited ? "soft_yaw" : "unlimited";
+    if (yaw_search_rad > 0.0) {
+      // A candidate search interval around the measured yaw. Do not use it
+      // as the mechanical joint range in the cost, certificate or package ID.
+      rec_lo_[kIdxYaw] =
+          std::max(rec_lo_[kIdxYaw], q0_[kIdxYaw] - yaw_search_rad);
+      rec_hi_[kIdxYaw] =
+          std::min(rec_hi_[kIdxYaw], q0_[kIdxYaw] + yaw_search_rad);
+      q_neutral_[kIdxYaw] = q0_[kIdxYaw];
+    }
+    j4_hold_probe_ = yaw_search_rad > 0.0 || execution_policy != nullptr
+                       ? "adaptive_yaw"
+                   : policy_.yaw_limited ? "soft_yaw" : "unlimited";
+    if (task_.waist_z.active) {
+      waist_z_locked_ = true;
+      waist_z_ = task_.waist_z;
+      active_.erase(std::remove_if(active_.begin(), active_.end(),
+                                   [](int j) { return j < 3; }),
+                    active_.end());
+    }
+    j4_dir_ = task_.j4_action_dir;
+    if (j4_dir_.active) {
+      j4_pinned_ = false;
+    }
   }
 
   bool knot_target_met(const Vec18& q, const KnotTarget& tgt) const {
@@ -445,9 +477,17 @@ class V2Solver {
     }
   }
 
-  FastPlanResult run() {
+  FastPlanResult run(ShortDescentFold short_descent_fold = ShortDescentFold::None) {
+    short_descent_fold_ = short_descent_fold;
     FastPlanResult out;
     std::string why;
+    if (deadline_ms_ == 0.0) {
+      out.reason = "deadline";
+      out.deadline_hit = true;
+      out.total_ms = elapsed_ms();
+      finish_report(out);
+      return out;
+    }
     if (!preflight(&why)) {
       out.reason = why;
       out.total_ms = elapsed_ms();
@@ -538,6 +578,80 @@ class V2Solver {
     return out;
   }
 
+  // Follow short, already aligned translations using neighboring IK poses.
+  // Keeping evenly spaced hand targets and a local joint anchor avoids the
+  // late change of waist/arm contribution that an endpoint-only seed can make.
+  FastPlanResult plan_local_translation(bool rise) {
+    FastPlanResult fail;
+    std::string why;
+    if (guards_ == nullptr || !preflight(&why) || stages_.size() != 1 ||
+        !stages_.front().hold_orientation) {
+      return fail;
+    }
+    const StageGeom& stage = stages_.front();
+    // For axial translations the sagittal waist and arm can share the
+    // displacement while preserving yaw and the tool orientation.
+    active_.erase(std::remove_if(active_.begin(), active_.end(),
+                                 [&](int j) {
+                                   return rise ? j >= arm_ + 5 : j == kIdxYaw;
+                                 }),
+                  active_.end());
+    const int count = std::max(2, static_cast<int>(
+        std::ceil((stage.b - stage.a).norm() / kKnotSpacingM)));
+    JointCurve path;
+    path.reserve(static_cast<std::size_t>(count + 1));
+    path.push_back(q0_);
+    KnotTarget target;
+    target.ori = true;
+    target.tol = stage.tol;
+    target.ori_tol = std::min(stage.ori_tol, 0.0016);
+    const double position_goal = std::min(0.00015, 0.25 * stage.tol);
+    for (int i = 1; i <= count; ++i) {
+      if (deadline_hit()) return fail;
+      const double u = static_cast<double>(i) / count;
+      target.p = stage.a + u * (stage.b - stage.a);
+      target.quat = quat_slerp_xyzw(stage.qa, stage.qb, u);
+      Vec18 q = path.back();
+      seed_ik(&q, target, path.back(), 20, rise ? 0.85 : 0.4, 4.0, position_goal);
+      const auto pose = kin_.fk(q, frame_);
+      if ((pose.col(3).head<3>() - target.p).norm() > 2.0 * position_goal ||
+          ori_error_xyzw(target.quat,
+                         rot_to_quat_xyzw(pose.block<3, 3>(0, 0))).norm() >
+              target.ori_tol) {
+        fail.reason = "local_lin_waypoint";
+        return fail;
+      }
+      path.push_back(q);
+    }
+    StageBoundary end;
+    end.sample_index = path.size() - 1;
+    end.stage_id = stage.stage_id;
+    end.stop_required = stage.stop_required;
+    end.wait_for_external_ack = stage.wait_ack;
+    end.position_tol_m = stage.tol;
+    end.orientation_tol_rad = stage.ori_tol;
+    end.has_orientation = true;
+    MotionTask measured = task_;
+    measured.q = q0_;
+    measured.dq = start_dq_;
+    measured.dq_known = start_dq_known_;
+    const double budget = deadline_ms_ < 0.0 ? -1.0
+                                             : std::max(0.0, deadline_ms_ - elapsed_ms());
+    auto result = time_and_certify_joint_path(
+        kin_, *guards_, measured, execution_policy_, weights_, path, {end},
+        collision_, budget, rise ? TimeLawProfile::Default
+                                 : TimeLawProfile::SmoothLinearStops);
+    if (result.ok) {
+      const char* direction = stage.b.x() > stage.a.x() ?
+          "advance_held_yaw" : "retreat_held_yaw";
+      result.candidate_digest = std::string("direct_lin=") +
+                                (rise ? "rise" : direction);
+      result.package.quality_report = result.candidate_digest;
+      result.total_ms = elapsed_ms();
+    }
+    return result;
+  }
+
  private:
   double elapsed_ms() const {
     return std::chrono::duration<double, std::milli>(
@@ -545,7 +659,14 @@ class V2Solver {
         .count();
   }
 
-  bool deadline_hit() {
+  bool deadline_hit() const {
+    if (deadline_hit_) {
+      return true;
+    }
+    if (deadline_ms_ == 0.0) {
+      deadline_hit_ = true;
+      return true;
+    }
     if (deadline_ms_ > 0.0 && elapsed_ms() > deadline_ms_) {
       deadline_hit_ = true;
       return true;
@@ -577,6 +698,22 @@ class V2Solver {
     const auto pose0 = kin_.fk(q0_, frame_);
     Vec3 prev = pose0.col(3).head<3>();
     Vec4 prev_quat = rot_to_quat_xyzw(pose0.block<3, 3>(0, 0));
+    const double yaw_room = policy_.yaw_abs_max_rad - std::abs(q0_[kIdxYaw]);
+    if (!samples_only_ && task_.stages.size() == 1 && !task_.waist_locked &&
+        !j4_dir_.active && task_.seed_knots.empty() && policy_.yaw_limited &&
+        yaw_room > 0.0 && yaw_room <= deg_to_rad(2.0) &&
+        lin_is_short_vertical(prev, task_.stages.front()) &&
+        lin_holds_tool_orientation(prev, prev_quat, task_.stages.front())) {
+      // Preserve half the room toward the nearby wall. The joint can still
+      // move inward to meet the line and tool orientation.
+      const double bound = policy_.yaw_abs_max_rad - 0.5 * yaw_room;
+      if (q0_[kIdxYaw] < 0.0) {
+        rec_lo_[kIdxYaw] = std::max(rec_lo_[kIdxYaw], -bound);
+      } else {
+        rec_hi_[kIdxYaw] = std::min(rec_hi_[kIdxYaw], bound);
+      }
+      j4_hold_probe_ = "vertical_yaw_reserve";
+    }
     for (const TaskStage& stage : task_.stages) {
       StageGeom g;
       g.a = prev;
@@ -590,6 +727,7 @@ class V2Solver {
       g.wait_ack = stage.wait_for_external_ack;
       g.qa = prev_quat;
       g.qb = stage.has_orientation ? stage.quat : prev_quat;
+      g.hold_orientation = lin_holds_tool_orientation(prev, prev_quat, stage);
       if (g.geo == TaskGeometry::FollowCurve) {
         *why = "follow_curve_not_implemented";
         return false;
@@ -612,7 +750,6 @@ class V2Solver {
     }
     task_tcp_dz_m_ =
         task_stages_tcp_dz_m(stages_.front().a.z(), task_.stages);
-    try_pin_j4_hold();
     return true;
   }
 
@@ -762,9 +899,10 @@ class V2Solver {
         }
         tgt.p = (1.0 - t) * stages_[s].a + t * stages_[s].b;
         tgt.quat = quat_slerp_xyzw(stages_[s].qa, stages_[s].qb, t);
-        // Lock flange orientation only at stage endpoints; mid LIN knots are
-        // position-only so the arm can use wrist redundancy along the drop.
-        tgt.ori = stages_[s].ori && (k == k1);
+        tgt.ori = stages_[s].ori && (k == k1 || stages_[s].hold_orientation);
+        if (stages_[s].hold_orientation) {
+          tgt.quat = stages_[s].qb;
+        }
         tgt.stage_endpoint = (k == k1);
         tgt.tol = stages_[s].tol;
         tgt.ori_tol = stages_[s].ori_tol;
@@ -778,8 +916,15 @@ class V2Solver {
   }
 
   double coordinated_drop_frac_for_attempt(int attempt_idx) const {
-    if (task_tcp_dz_m_ >= -0.02) {
+    if (task_tcp_dz_m_ >= -0.02 && task_.torso_drop_frac < 0.0) {
       return 0.0;
+    }
+    if (task_.torso_drop_frac >= 0.0) {
+      const double base = task_.torso_drop_frac;
+      if (attempt_idx <= 0) {
+        return base;
+      }
+      return std::min(0.85, base + 0.12);
     }
     const double base = (task_tcp_dz_m_ < -0.03) ? 0.45 : 0.30;
     if (attempt_idx <= 0) {
@@ -790,11 +935,11 @@ class V2Solver {
 
   static bool plan_failure_retryable(const std::string& stage,
                                      const std::string& reason) {
-    if (reason == "deadline") {
+    if (reason == "deadline" || reason.rfind("z_squat:", 0) == 0 ||
+        reason.rfind("z_waist_path:", 0) == 0) {
       return false;
     }
     (void)stage;
-    (void)reason;
     return true;
   }
 
@@ -836,7 +981,50 @@ class V2Solver {
 
     const int iters0 = iterations_;
     const double t_seed0 = elapsed_ms();
-    if (!use_warm) {
+    bool external_seed = false;
+    if (!use_warm && task_.seed_knots.size() >= 2 && stages_.size() == 1 &&
+        task_.seed_knots.size() <= static_cast<std::size_t>(kMaxKnots)) {
+      trial = task_.seed_knots;
+      trial.front() = q0_;
+      if (wrist_band_active_) {
+        for (Vec18& q : trial) {
+          for (int j = arm_ + 5; j < arm_ + 7; ++j) {
+            q[j] = std::clamp(q[j], rec_lo_[j], rec_hi_[j]);
+          }
+        }
+      }
+      const int K = static_cast<int>(trial.size());
+      knot_of_stage_ = {0, K - 1};
+      targets->assign(static_cast<std::size_t>(K), KnotTarget{});
+      (*targets)[0].p = stages_[0].a;
+      (*targets)[0].quat = stages_[0].qa;
+      (*targets)[0].geometry = stages_[0].geo;
+      (*targets)[0].stage_index = 0;
+      const int n = std::max(1, K - 1);
+      for (int k = 0; k < K; ++k) {
+        const double t = static_cast<double>(k) / static_cast<double>(n);
+        KnotTarget& tgt = (*targets)[static_cast<std::size_t>(k)];
+        if (k == 0) {
+          continue;
+        }
+        tgt.p = (1.0 - t) * stages_[0].a + t * stages_[0].b;
+        tgt.quat = quat_slerp_xyzw(stages_[0].qa, stages_[0].qb, t);
+        tgt.ori = stages_[0].ori &&
+                  (k == K - 1 || stages_[0].hold_orientation);
+        if (stages_[0].hold_orientation) {
+          tgt.quat = stages_[0].qb;
+        }
+        tgt.stage_endpoint = (k == K - 1);
+        tgt.tol = stages_[0].tol;
+        tgt.ori_tol = stages_[0].ori_tol;
+        tgt.stage_index = 0;
+        tgt.geometry = stages_[0].geo;
+      }
+      // Keep the solved waist. Stamping the geometric path here replaces the
+      // J1/J2 the coarse IK used to reach the hand.
+      external_seed = true;
+    }
+    if (!use_warm && !external_seed) {
       seed_curve(&trial, *targets, SeedKind::Coordinated);
     }
     if (attempt_idx > 0) {
@@ -858,7 +1046,34 @@ class V2Solver {
     seed_ik_ms_ += cand->seed_ms;
 
     const double t_sqp0 = elapsed_ms();
-    if (attempt_idx == 0 && (seed_certified || seed_coarse_ok)) {
+    if (external_seed) {
+      // A coarse chain already inside the task sphere stays. Polishing it
+      // can walk the hand back off that sphere.
+      if (!seed_certified) {
+        const JointCurve held = trial;
+        polish_endpoints_only(&trial, *targets);
+        std::string why;
+        if (!accept_knots(trial, *targets, &why, 0.0)) {
+          double held_err = 0.0;
+          double now_err = 0.0;
+          for (std::size_t k = 1; k < trial.size(); ++k) {
+            if (!(*targets)[k].stage_endpoint) {
+              continue;
+            }
+            held_err = std::max(
+                held_err,
+                ((*targets)[k].p - kin_.fk_pos(held[k], frame_)).norm());
+            now_err = std::max(
+                now_err,
+                ((*targets)[k].p - kin_.fk_pos(trial[k], frame_)).norm());
+          }
+          if (now_err > held_err + 1e-4) {
+            trial = held;
+          }
+        }
+        correct_external_seed(&trial, *targets);
+      }
+    } else if (attempt_idx == 0 && (seed_certified || seed_coarse_ok)) {
       // Endpoints are on the 3 mm sphere; LIN mids ≤10 mm are densify-repair
       // work. Do not run Phase-B feasibility that trades J4/wrist for a
       // coarse 3 mm mid the interpolator will fix.
@@ -887,22 +1102,63 @@ class V2Solver {
     }
     cand->fold_gn = measure_fold_ruler(trial, left_);
     trace_fold_stages(tag, "post_gn", trial);
-    if (!accept_knots(trial, *targets, &accept_why, 0.0)) {
+    const JointCurve repair_base = trial;
+    if (!external_seed && !accept_knots(trial, *targets, &accept_why, 0.0)) {
       refine_lin_mids(&trial, targets);
     }
-    // Endpoints stay on the 3 mm task sphere; LIN mids may still be coarse
+    // Endpoints stay on the task sphere; LIN mids may still be coarse
     // here and are repaired by densify (10 mm admit, not a skip of refine).
-    if (!accept_knots(trial, *targets, &accept_why, kCoarseLinMidAdmitM,
+    if (!external_seed &&
+        !accept_knots(trial, *targets, &accept_why, kCoarseLinMidAdmitM,
                       /*gate_lin_mid=*/false)) {
       polish_knots(&trial, *targets);
     }
-    polish_endpoints_only(&trial, *targets);
+    if (!(external_seed && seed_certified)) {
+      polish_endpoints_only(&trial, *targets);
+    }
+    if (external_seed &&
+        !accept_knots(trial, *targets, &accept_why, 0.0)) {
+      double base_err = 0.0;
+      double now_err = 0.0;
+      for (std::size_t k = 1; k < trial.size(); ++k) {
+        if (!(*targets)[k].stage_endpoint) {
+          continue;
+        }
+        base_err = std::max(
+            base_err,
+            ((*targets)[k].p - kin_.fk_pos(repair_base[k], frame_)).norm());
+        now_err = std::max(
+            now_err, ((*targets)[k].p - kin_.fk_pos(trial[k], frame_)).norm());
+      }
+      if (now_err > base_err + 1e-4) {
+        trial = repair_base;
+      }
+    }
     cand->fold_ep = measure_fold_ruler(trial, left_);
     trace_fold_stages(tag, "post_geom", trial);
     cand->sqp_ms = elapsed_ms() - t_sqp0;
     sqp_ms_ += cand->sqp_ms;
     cand->gn_iters = iterations_ - iters0;
 
+    project_j4_direction(&trial);
+    if (external_seed) {
+      const JointCurve projected = trial;
+      regrasp_arm_holding_j4(&trial, *targets);
+      auto end_err = [&](const JointCurve& curve) {
+        double err = 0.0;
+        for (std::size_t k = 1; k < curve.size() && k < targets->size(); ++k) {
+          if (!(*targets)[k].stage_endpoint) {
+            continue;
+          }
+          err = std::max(
+              err, ((*targets)[k].p - kin_.fk_pos(curve[k], frame_)).norm());
+        }
+        return err;
+      };
+      if (end_err(trial) > end_err(projected) + 1e-4) {
+        trial = projected;
+      }
+    }
     if (!accept_knots(trial, *targets, &accept_why, kCoarseLinMidAdmitM,
                       /*gate_lin_mid=*/false)) {
       cand->fail_stage = "knots";
@@ -1027,12 +1283,74 @@ class V2Solver {
     cand->densify_ok = true;
     cand->densify_ms = elapsed_ms() - t_den0;
     densify_ms_ += elapsed_ms() - t_den0;
+    if (wrist_band_active_) {
+      for (const Vec18& q : samples) {
+        for (int j = arm_ + 5; j < arm_ + 7; ++j) {
+          if (!(q[j] >= rec_lo_[j] - 1e-9 && q[j] <= rec_hi_[j] + 1e-9)) {
+            cand->densify_ok = false;
+            cand->fail_stage = "densify";
+            cand->fail_reason = "wrist_band";
+            *last_why = cand->fail_reason;
+            digest << " | " << tag << ":fail=densify:wrist_band";
+            return false;
+          }
+        }
+      }
+    }
     cand->fold_den = measure_fold_ruler(samples, left_);
     trace_fold_stages(tag, "post_densify", samples);
+    if (samples_only_) {
+      TrajectoryPackage pkg;
+      pkg.generation = task_.generation;
+      pkg.task_digest = motion_task_digest(task_);
+      pkg.model_digest = digest_of_string(task_.model_digest);
+      pkg.limits_digest = limits_digest_of(policy_);
+      pkg.path_id = path_id_of(samples);
+      pkg.start_q = q0_;
+      pkg.start_dq = start_dq_;
+      pkg.start_dq_known = start_dq_known_;
+      pkg.left = left_;
+      pkg.samples = samples;
+      pkg.stage_boundaries = boundaries;
+      pkg.planner = "unified_multistage_v2";
+      plan_trial.ok = true;
+      plan_trial.reason = "joint_path";
+      plan_trial.package = std::move(pkg);
+      plan_trial.iterations = iterations_;
+      samples_ = plan_trial.package.samples;
+      cand->selected = true;
+      *best_ok = std::move(plan_trial);
+      chosen_seed_ = static_cast<int>(SeedKind::Coordinated);
+      digest << " | " << tag << ":joint_path"
+             << " den_ms=" << cand->densify_ms
+             << " n=" << best_ok->package.samples.size();
+      (void)targets;
+      return true;
+    }
+
+    if (small_yaw_descent_) {
+      constexpr double kFoldMaxRad = 3.0 * kPi / 180.0;
+      if (std::max({cand->fold_den.j4_rad, cand->fold_den.j6_rad,
+                    cand->fold_den.j7_rad,
+                    joint_path_foldback_rad(samples, elbow_joint_index(left_))}) >
+          kFoldMaxRad) {
+        *last_why = "short_descent_foldback";
+        digest << " | " << tag << ":fail=" << *last_why;
+        return false;
+      }
+    }
 
     const double t_law0 = elapsed_ms();
+    const auto deadline_at = t0_ +
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double, std::milli>(std::max(0.0, deadline_ms_)));
+    const auto* deadline = deadline_ms_ > 0.0 ? &deadline_at : nullptr;
     const TimeParameterizer parameterizer;
-    law = parameterizer.compute(samples, policy_, boundaries);
+    const auto profile = small_yaw_descent_ ? TimeLawProfile::ShortDescent
+                                            : TimeLawProfile::Default;
+    law = parameterizer.compute(samples, execution_policy_, boundaries, &kin_,
+                                collision_, nullptr, deadline, 1.0, frame_,
+                                profile);
     cand->time_ms = elapsed_ms() - t_law0;
     time_law_ms_ += elapsed_ms() - t_law0;
     if (!law.ok) {
@@ -1053,7 +1371,8 @@ class V2Solver {
     pkg_probe.time_law = law;
     pkg_probe.stage_boundaries = boundaries;
     pkg_probe.left = left_;
-    cert = validate_actual_q_of_t(pkg_probe, task_, policy_, kin_, guards_);
+    cert = validate_actual_q_of_t(pkg_probe, task_, execution_policy_, kin_,
+                                  guards_, collision_, deadline);
     cand->cert_ms = elapsed_ms() - t_cert0;
     certify_ms_ += elapsed_ms() - t_cert0;
     if (!cert.passed) {
@@ -1066,6 +1385,35 @@ class V2Solver {
       digest << " | " << tag << ":fail=cert:" << cand->fail_reason
              << " cert_ms=" << cand->cert_ms;
       return false;
+    }
+    if (!task_.waist_z.active || task_.waist_z.gate_here) {
+      std::size_t prep_idx = samples.empty() ? 0 : samples.size() / 3;
+      if (!boundaries.empty()) {
+        prep_idx = std::min(boundaries.front().sample_index, samples.size() - 1);
+      } else if (waist_z_locked_ && !samples.empty()) {
+        double best = 1e9;
+        for (std::size_t i = 0; i < samples.size(); ++i) {
+          const double d0 = samples[i][0] - waist_z_.q_prep[0];
+          const double d1 = samples[i][1] - waist_z_.q_prep[1];
+          const double d2 = samples[i][2] - waist_z_.q_prep[2];
+          const double d = d0 * d0 + d1 * d1 + d2 * d2;
+          if (d < best) {
+            best = d;
+            prep_idx = i;
+          }
+        }
+      }
+      const ZSquatShapeReport zrep =
+          check_z_squat_shape(task_, pkg_probe, kin_, prep_idx);
+      if (zrep.checked && !zrep.ok) {
+        cand->fail_stage = "z_squat";
+        cand->fail_reason = std::string("z_squat:") + zrep.detail;
+        *last_why = cand->fail_reason;
+        digest << " | " << tag << ":fail=" << cand->fail_reason
+               << " prep_mm=" << (zrep.body_drop_prep_m * 1000.0)
+               << " tip_mm=" << (zrep.body_drop_tip_m * 1000.0);
+        return false;
+      }
     }
     cand->cert_ok = true;
 
@@ -1083,11 +1431,18 @@ class V2Solver {
         samples, q0_, left_, policy_, dens_soft, pitch_envelope(),
         &sample_ends);
 
+    if (deadline_hit()) {
+      cand->fail_stage = "certify";
+      cand->fail_reason = "deadline";
+      *last_why = cand->fail_reason;
+      return false;
+    }
+
     TrajectoryPackage pkg;
     pkg.generation = task_.generation;
     pkg.task_digest = motion_task_digest(task_);
     pkg.model_digest = digest_of_string(task_.model_digest);
-    pkg.limits_digest = limits_digest_of(policy_);
+    pkg.limits_digest = limits_digest_of(execution_policy_);
     pkg.path_id = path_id_of(samples);
     pkg.start_q = q0_;
     pkg.start_dq = start_dq_;
@@ -1165,6 +1520,42 @@ class V2Solver {
     return true;
   }
 
+  bool constant_pitch_z_descent(WaistZPath* path) const {
+    Vec18 tip = q0_;
+    tip.head<3>() = Eigen::Map<const Vec3>(path->q_tip);
+    const double target_z = kin_.fk_pos(tip, "Body_Link").z();
+    const double pitch = q0_.head<3>().sum();
+
+    // Keep the selected J1 fold and body drop. Redistribute the J2/J3 travel
+    // at measured pitch, giving the arm a different pose at the same height.
+    for (int i = 0; i < 8; ++i) {
+      tip[2] = pitch - tip[0] - tip[1];
+      const double error = target_z - kin_.fk_pos(tip, "Body_Link").z();
+      if (std::abs(error) <= 1e-8) {
+        break;
+      }
+      const Mat6x18 jac = kin_.jacobian_spatial(tip, "Body_Link");
+      const double dz_dj2 = jac(2, 1) - jac(2, 2);
+      if (std::abs(dz_dj2) < 1e-6) {
+        return false;
+      }
+      tip[1] += std::clamp(error / dz_dj2, -0.2, 0.2);
+    }
+    tip[2] = pitch - tip[0] - tip[1];
+    const double opposition = -(tip[0] - q0_[0]) * (tip[1] - q0_[1]);
+    constexpr double kHeightTolM = 0.0002;
+    if (opposition < kZSquatMinOppRad * kZSquatMinOppRad ||
+        joint_violates_effective_work_box(tip, q0_, policy_) ||
+        std::abs(kin_.fk_pos(tip, "Body_Link").z() - target_z) > kHeightTolM) {
+      return false;
+    }
+    // The single grasp waypoint has no intermediate waist phase or stop.
+    // Advance the complete Z fold on the same progress as the hand line.
+    path->s_prep = 1.0;
+    Eigen::Map<Vec3>(path->q_tip) = tip.head<3>();
+    return true;
+  }
+
   // One CoordinatedWaistArm main solve; at most one same-direction retry under
   // the shared 1 s budget. No multi-posture scoring or severe backup.
   bool solve_certify_serial(std::vector<KnotTarget>* targets,
@@ -1196,7 +1587,11 @@ class V2Solver {
     bool have_warm = false;
     bool warm_continue_gn = false;
 
-    for (int attempt = 0; attempt < 2; ++attempt) {
+    const bool try_wrist_hold = stages_.size() == 1 &&
+                                stages_.front().hold_orientation &&
+                                lin_is_short_vertical(stages_.front().a,
+                                                      task_.stages.front());
+    for (int attempt = try_wrist_hold ? -1 : 0; attempt < 2; ++attempt) {
       if (deadline_hit()) {
         last_why = "deadline";
         digest << " | attempt=" << attempt << ":deadline";
@@ -1213,6 +1608,169 @@ class V2Solver {
       const std::vector<KnotTarget> layout_targets = *targets;
       const std::vector<int> layout_kos = knot_of_stage_;
       KnotCandidate cand;
+      if (attempt < 0) {
+        // Vertical LIN: keep J6/J7 at the aligned seam. A small band is only
+        // for the case where a hard lock cannot meet the line, the limits,
+        // or the orientation. The ordinary solve remains if both fail.
+        const double full_deadline = deadline_ms_;
+        const WaistZPath original_waist_z = waist_z_;
+        const Vec18 original_lo = rec_lo_;
+        const Vec18 original_hi = rec_hi_;
+        const std::vector<int> original_active = active_;
+        struct WristTrial {
+          double band;
+          bool refold;
+        };
+        const WristTrial trials[] = {{0.0, false}, {0.0, true}, {0.08, false}};
+        bool held = false;
+        bool wrist_trials_failed_orientation = true;
+        std::string hold_why = "wrist_hold";
+        const auto orientation_failed = [&] {
+          return hold_why == "unified_ik:lin_orientation" ||
+                 hold_why.rfind("unified_ik:endpoint_orientation:", 0) == 0;
+        };
+        for (const auto& trial : trials) {
+          waist_z_ = original_waist_z;
+          if (trial.refold &&
+              (short_descent_fold_ != ShortDescentFold::Deeper ||
+               !orientation_failed() ||
+               !constant_pitch_z_descent(&waist_z_))) {
+            continue;
+          }
+          const double band = trial.band;
+          rec_lo_ = original_lo;
+          rec_hi_ = original_hi;
+          active_ = original_active;
+          wrist_held_ = band <= 1e-9;
+          bool band_ok = true;
+          for (int w = 0; w < 2; ++w) {
+            const int j = arm_ + 5 + w;
+            const double lo = std::max(original_lo[j], q0_[j] - band);
+            const double hi = std::min(original_hi[j], q0_[j] + band);
+            if (lo > hi) {
+              band_ok = false;
+            }
+            rec_lo_[j] = lo;
+            rec_hi_[j] = hi;
+          }
+          if (!band_ok) {
+            wrist_trials_failed_orientation = false;
+            hold_why = "wrist_band";
+            rec_lo_ = original_lo;
+            rec_hi_ = original_hi;
+            continue;
+          }
+          const double now = elapsed_ms();
+          const double remain =
+              full_deadline > 0.0 ? full_deadline - now : 200.0;
+          const double slice = trial.refold ? 35.0 : (wrist_held_ ? 120.0 : 80.0);
+          const double hold_budget = std::min(slice, remain * 0.45);
+          if (hold_budget < 8.0) {
+            wrist_trials_failed_orientation = false;
+            hold_why = "hold_budget";
+            wrist_held_ = false;
+            rec_lo_ = original_lo;
+            rec_hi_ = original_hi;
+            active_ = original_active;
+            break;
+          }
+          deadline_ms_ = now + hold_budget;
+          deadline_hit_ = false;
+          wrist_band_active_ = true;
+          if (wrist_held_) {
+            active_.erase(std::remove_if(active_.begin(), active_.end(),
+                                         [&](int j) { return j >= arm_ + 5; }),
+                          active_.end());
+          }
+          digest << (wrist_held_ ? " | wrist_hold:lock" : " | wrist_hold:band");
+          if (trial.refold) {
+            digest << "_constant_pitch_z";
+          }
+          KnotCandidate hold_cand;
+          const bool hold_knots_ok = solve_coordinated_knots(
+              0, &hold_cand, targets, layout, layout_targets, layout_kos,
+              nullptr, nullptr, false, digest, &hold_why);
+          const bool hold_budget_hit = deadline_hit();
+          deadline_ms_ = full_deadline;
+          deadline_hit_ = false;
+          if (hold_knots_ok && !hold_budget_hit &&
+              certify_coordinated_package(&hold_cand, targets, best_ok, digest,
+                                          &hold_why)) {
+            digest << " | wrist_hold=" << (wrist_held_ ? "lock" : "band");
+            if (trial.refold) {
+              digest << " | constant_pitch_z=1";
+            }
+            held = true;
+            break;
+          }
+          hold_why = hold_budget_hit ? "hold_budget" : hold_why;
+          wrist_trials_failed_orientation &= orientation_failed();
+          wrist_band_active_ = false;
+          wrist_held_ = false;
+          waist_z_ = original_waist_z;
+          rec_lo_ = original_lo;
+          rec_hi_ = original_hi;
+          active_ = original_active;
+          // A deeper fixed Z fold can leave the hard-locked wrist unable to
+          // reach the endpoint. Let the wrist find a continuous solution
+          // within a smaller waist-yaw window before trying the narrow band.
+          if (short_descent_fold_ == ShortDescentFold::Deeper && band == 0.0 &&
+              !trial.refold &&
+              hold_why.rfind("unified_ik:endpoint_position:", 0) == 0) {
+            const double start = elapsed_ms();
+            const double remaining = full_deadline > 0.0
+                                         ? full_deadline - start : 200.0;
+            const double solve_slice = std::min(50.0, remaining * 0.45);
+            if (solve_slice < 8.0) continue;
+            constexpr double kYawWindow = 5.0 * kPi / 180.0;
+            rec_lo_[kIdxYaw] = std::max(original_lo[kIdxYaw], q0_[kIdxYaw] - kYawWindow);
+            rec_hi_[kIdxYaw] = std::min(original_hi[kIdxYaw], q0_[kIdxYaw] + kYawWindow);
+            small_yaw_descent_ = true;
+            deadline_ms_ = start + solve_slice;
+            KnotCandidate descent_cand;
+            std::string descent_why;
+            digest << " | wrist_hold:small_yaw_free";
+            const bool knots_ok = solve_coordinated_knots(
+                0, &descent_cand, targets, layout, layout_targets, layout_kos,
+                nullptr, nullptr, false, digest, &descent_why);
+            const bool solve_budget_hit = deadline_hit();
+            deadline_ms_ = full_deadline;
+            deadline_hit_ = false;
+            if (knots_ok && !solve_budget_hit &&
+                certify_coordinated_package(&descent_cand, targets, best_ok,
+                                            digest, &descent_why)) {
+              held = true;
+              break;
+            }
+            small_yaw_descent_ = false;
+            rec_lo_ = original_lo;
+            rec_hi_ = original_hi;
+          }
+        }
+        if (held) {
+          if (digest_out != nullptr) {
+            *digest_out = digest.str();
+          }
+          return true;
+        }
+        wrist_held_ = false;
+        waist_z_ = original_waist_z;
+        rec_lo_ = original_lo;
+        rec_hi_ = original_hi;
+        active_ = original_active;
+        digest << " | wrist_hold=0 fallback=" << hold_why;
+        // Try the deeper Z fold before freeing both wrist joints on this
+        // fixed waist path. Both wrist trials already failed tool orientation.
+        if (short_descent_fold_ == ShortDescentFold::Standard &&
+            wrist_trials_failed_orientation) {
+          *why = hold_why;
+          if (digest_out != nullptr) {
+            *digest_out = digest.str();
+          }
+          return false;
+        }
+        continue;
+      }
       const bool knots_ok = solve_coordinated_knots(
           attempt, &cand, targets, layout, layout_targets, layout_kos,
           have_warm ? &warm_knots : nullptr, have_warm ? &warm_kos : nullptr,
@@ -1349,15 +1907,26 @@ class V2Solver {
   // drop_frac in (0,1]: share of TCP height drop sought from torso height.
   // Not a fixed squat table — scaled by current q0 and task_tcp_dz_m_.
   Vec18 z_squat_prior(double drop_frac) const {
-    Vec18 q = q0_;
-    if (task_.waist_locked || !(task_tcp_dz_m_ < -0.02)) {
+    if (task_.waist_locked || drop_frac <= 1e-6) {
       return unbiased_neutral();
     }
-    const double z0 = kin_.fk_pos(q0_, "Body_Link").z();
-    const double z_goal = z0 + drop_frac * task_tcp_dz_m_;  // tcp_dz < 0
-    // Prefer opening a Z-shape: J1↑ / J2↓ (opposing) lowers height with less
-    // pitch growth than pure lean. Solve damped LS on [dz, dpitch, dx].
-    const double pitch_target = descent_pitch_target();
+    double tcp_drop = task_tcp_dz_m_;
+    if (task_.torso_drop_frac > 1e-6 && tcp_drop >= -0.02) {
+      // Segmented PREP may be nearly level in TCP while the full task still
+      // needs early torso sharing — scale from the shared drop_frac.
+      tcp_drop = -std::max(0.10, 0.55 * task_.torso_drop_frac);
+    }
+    // Opposing J1/J2 motion lowers the torso with less pitch change.
+    return torso_height_prior(drop_frac * tcp_drop, descent_pitch_target(),
+                              0.22 * drop_frac);
+  }
+
+  Vec18 torso_height_prior(double dz_m, double pitch_target,
+                           double opposition_bias = 0.0) const {
+    Vec18 q = q0_;
+    const double z_goal = kin_.fk_pos(q0_, "Body_Link").z() + dz_m;
+    // The same sagittal Jacobian supplies a rise seed. Only J1–J3 are used to
+    // create the seed. The subsequent TCP solve coordinates all active axes.
     for (int it = 0; it < 12; ++it) {
       const Vec3 p = kin_.fk_pos(q, "Body_Link");
       const Mat6x18 J = kin_.jacobian_spatial(q, "Body_Link");
@@ -1382,10 +1951,8 @@ class V2Solver {
         }
         H(i, i) += w_reg + 1e-3;
       }
-      // Mild Z bias: encourage J1/J2 opposite signs relative to start.
-      const double z_bias = 0.22 * drop_frac;
-      g[0] += z_bias;
-      g[1] -= z_bias;
+      g[0] += opposition_bias;
+      g[1] -= opposition_bias;
       const Eigen::LDLT<Eigen::Matrix<double, 3, 3>> ldlt(H);
       if (ldlt.info() != Eigen::Success) {
         break;
@@ -1510,6 +2077,67 @@ class V2Solver {
     }
   }
 
+  double waist_progress(int k, int n_knots) const {
+    const double s0 = waist_z_.s0;
+    const double s1 = waist_z_.s1;
+    if (n_knots <= 1) {
+      return s0;
+    }
+    if (knot_of_stage_.size() >= 3) {
+      const int kp = knot_of_stage_[1];
+      const int kl = knot_of_stage_.back();
+      if (k <= kp) {
+        const double u = kp > 0 ? static_cast<double>(k) / static_cast<double>(kp)
+                                : 0.0;
+        return s0 + u * (waist_z_.s_prep - s0);
+      }
+      const double u =
+          kl > kp ? static_cast<double>(k - kp) / static_cast<double>(kl - kp)
+                  : 1.0;
+      return waist_z_.s_prep + u * (s1 - waist_z_.s_prep);
+    }
+    const double u =
+        static_cast<double>(k) / static_cast<double>(n_knots - 1);
+    return s0 + u * (s1 - s0);
+  }
+
+  double waist_s_at_knot_progress(int k, int k_end, double t) const {
+    const double s0 = waist_progress(k, k_end);
+    const double s1 = waist_progress(std::min(k + 1, k_end), k_end);
+    return (1.0 - t) * s0 + t * s1;
+  }
+
+  void stamp_waist(Vec18* q, double s) const {
+    if (!waist_z_locked_ || q == nullptr) {
+      return;
+    }
+    double j1 = 0.0;
+    double j2 = 0.0;
+    double j3 = 0.0;
+    const double seam = waist_z_.s_prep;
+    const double half_width = 0.5 * std::min(seam, 1.0 - seam);
+    if (short_descent_fold_ != ShortDescentFold::None &&
+        (wrist_held_ || small_yaw_descent_) && std::abs(s - seam) < half_width) {
+      // This waypoint has no physical PREP boundary. Blend the two fold
+      // slopes before IK. The integrated smoothstep keeps the endpoints and
+      // makes the slope and curvature continuous. A constant pitch stays constant.
+      const double width = 2.0 * half_width;
+      const double u = (s - seam + half_width) / width;
+      const double blend = width * u * u * u * (1.0 - 0.5 * u);
+      for (int j = 0; j < 3; ++j) {
+        const double first = (waist_z_.q_prep[j] - waist_z_.q_start[j]) / seam;
+        const double second = (waist_z_.q_tip[j] - waist_z_.q_prep[j]) /
+                              (1.0 - seam);
+        (*q)[j] = waist_z_.q_start[j] + s * first + blend * (second - first);
+      }
+      return;
+    }
+    sample_waist_z(waist_z_, s, &j1, &j2, &j3);
+    (*q)[0] = j1;
+    (*q)[1] = j2;
+    (*q)[2] = j3;
+  }
+
   void seed_curve(JointCurve* knots, const std::vector<KnotTarget>& targets,
                   SeedKind kind) {
     const int K = static_cast<int>(knots->size());
@@ -1521,7 +2149,8 @@ class V2Solver {
     } else if (kind == SeedKind::ZSquatMild || kind == SeedKind::ZSquatStrong) {
       waist_w = 0.25;  // freer waist for squat prior
     } else if (kind == SeedKind::Coordinated) {
-      waist_w = (task_tcp_dz_m_ < -0.02) ? 0.25 : 0.4;
+      waist_w = (task_tcp_dz_m_ < -0.02 || task_.torso_drop_frac > 1e-6) ? 0.25
+                                                                         : 0.4;
       if (waist_near_hard_wall()) {
         waist_w = 80.0;
       }
@@ -1541,7 +2170,17 @@ class V2Solver {
         (kind == SeedKind::ZSquatMild || kind == SeedKind::Coordinated)
             ? std::max(0.0, weights_.j4_twist)
             : -1.0;
+    const bool rise_seed = torso_rise_share_ > 0.0;
+    const Vec18 rise_waist = rise_seed
+        ? torso_height_prior(torso_rise_share_ *
+                                 (stages_.front().b.z() - stages_.front().a.z()),
+                             q0_.head<3>().sum())
+        : q0_;
     const int n_end = std::max(1, static_cast<int>(stages_.size()));
+    const int K_stamp = static_cast<int>(knots->size());
+    if (waist_z_locked_ && K_stamp > 0) {
+      stamp_waist(&(*knots)[0], waist_progress(0, K_stamp));
+    }
 
     // 1) Stage endpoints first (shared PREP stored once, inherited by next).
     for (std::size_t s = 0; s < stages_.size(); ++s) {
@@ -1551,6 +2190,8 @@ class V2Solver {
       const double u =
           static_cast<double>(s + 1) / static_cast<double>(n_end);
       apply_seed_anchor_bias(&anchor, kind, u, neutral, squat);
+      stamp_waist(&(*knots)[static_cast<std::size_t>(k1)],
+                  waist_progress(k1, K_stamp));
       seed_ik(&(*knots)[static_cast<std::size_t>(k1)],
               targets[static_cast<std::size_t>(k1)], anchor, 24, waist_w,
               yaw_w);
@@ -1585,13 +2226,254 @@ class V2Solver {
         Vec18 anchor = (*knots)[static_cast<std::size_t>(k - 1)];
         const double u =
             static_cast<double>(k) / static_cast<double>(std::max(1, K - 1));
-        apply_seed_anchor_bias(&anchor, kind, u, neutral, squat);
+        if (!stages_[s].hold_orientation) {
+          apply_seed_anchor_bias(&anchor, kind, u, neutral, squat);
+        }
+        if (rise_seed) {
+          anchor.head<3>() =
+              (1.0 - u) * q0_.head<3>() + u * rise_waist.head<3>();
+        }
+        stamp_waist(&(*knots)[static_cast<std::size_t>(k)],
+                    waist_progress(k, K_stamp));
         seed_ik(&(*knots)[static_cast<std::size_t>(k)],
                 targets[static_cast<std::size_t>(k)], anchor, 16, waist_w,
                 yaw_w);
         post_seed_endpoint(&(*knots)[static_cast<std::size_t>(k)], kind);
         ++iterations_;
       }
+    }
+  }
+
+  // Drop floor is the full-action 12%/32% line, not this segment's own start.
+  bool endpoint_drop_holds(const Vec18& q) const {
+    if (waist_z_.min_endpoint_drop_m < 0.0 || waist_z_.body_z0_m < -0.5) {
+      return true;
+    }
+    const double drop =
+        waist_z_.body_z0_m - kin_.fk_pos(q, "Body_Link").z();
+    return drop + 1e-6 >= waist_z_.min_endpoint_drop_m;
+  }
+
+  bool endpoint_ori_holds(const Vec18& q, const KnotTarget& tgt) const {
+    if (!tgt.ori) {
+      return true;
+    }
+    const auto pose = kin_.fk(q, frame_);
+    const double oe =
+        ori_error_xyzw(tgt.quat, rot_to_quat_xyzw(pose.block<3, 3>(0, 0)))
+            .norm();
+    return oe <= tgt.ori_tol + 1e-6;
+  }
+
+  bool curve_drop_holds(const JointCurve& knots,
+                        const std::vector<KnotTarget>& targets) const {
+    const int n = std::min(static_cast<int>(knots.size()),
+                           static_cast<int>(targets.size()));
+    for (int k = 1; k < n; ++k) {
+      if (!targets[static_cast<std::size_t>(k)].stage_endpoint) {
+        continue;
+      }
+      if (!endpoint_drop_holds(knots[static_cast<std::size_t>(k)])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Small damped waist steps inside the work box, then the existing arm IK.
+  // A step is kept only when TCP error falls and the pose still meets the
+  // work box, pitch, J4 direction, endpoint orientation, and the action drop.
+  void correct_external_seed(JointCurve* knots,
+                             const std::vector<KnotTarget>& targets) {
+    if (knots == nullptr || knots->size() < 2 || targets.size() != knots->size()) {
+      return;
+    }
+    const JointCurve backup = *knots;
+    const WaistZPath waist_backup = waist_z_;
+    auto pos_err = [&](const Vec18& q, const KnotTarget& tgt) {
+      return (tgt.p - kin_.fk_pos(q, frame_)).norm();
+    };
+    auto end_err = [&](const JointCurve& ks) {
+      double e = 0.0;
+      for (std::size_t k = 1; k < ks.size(); ++k) {
+        if (!targets[k].stage_endpoint) {
+          continue;
+        }
+        e = std::max(e, pos_err(ks[k], targets[k]));
+      }
+      return e;
+    };
+    auto boxed = [&](const Vec18& q) {
+      if (!q.allFinite() || joint_violates_effective_work_box(q, q0_, policy_) ||
+          joint_violates_yaw_task_box(q, policy_)) {
+        return false;
+      }
+      return std::abs(q[0] + q[1] + q[2]) <= pitch_envelope() + 1e-6;
+    };
+    auto clamp_waist = [&](Vec18* q, double pitch_keep) {
+      for (int j = 0; j < 3; ++j) {
+        const double lo = std::max(work_lo_[j], rec_lo_[j]);
+        const double hi = std::min(work_hi_[j], rec_hi_[j]);
+        if (lo <= hi) {
+          (*q)[j] = std::clamp((*q)[j], lo, hi);
+        }
+      }
+      (*q)[2] = pitch_keep - (*q)[0] - (*q)[1];
+      const double lo2 = std::max(work_lo_[2], rec_lo_[2]);
+      const double hi2 = std::min(work_hi_[2], rec_hi_[2]);
+      if (lo2 <= hi2) {
+        (*q)[2] = std::clamp((*q)[2], lo2, hi2);
+      }
+    };
+    const int K = static_cast<int>(knots->size());
+    for (int k = 1; k < K; ++k) {
+      const KnotTarget& tgt = targets[static_cast<std::size_t>(k)];
+      if (!tracks_cartesian_knot(tgt)) {
+        continue;
+      }
+      Vec18& q = (*knots)[static_cast<std::size_t>(k)];
+      if (!tgt.stage_endpoint) {
+        if (tgt.ori && !endpoint_ori_holds(q, tgt)) {
+          const Vec18 anchor = q;
+          seed_ik(&q, tgt, anchor, 16, 80.0, 40.0);
+        }
+        continue;
+      }
+      const double pitch0 = q[0] + q[1] + q[2];
+      const Vec18& prev = (*knots)[static_cast<std::size_t>(k - 1)];
+      auto hold_direction = [&](Vec18* t) {
+        if (!j4_dir_.active) {
+          return;
+        }
+        auto axis = [&](int joint, int sign, double anchor) {
+          if (sign > 1 || sign < -1) {
+            return;
+          }
+          if (sign == 0) {
+            (*t)[joint] = anchor;
+          } else if (sign > 0) {
+            (*t)[joint] = std::max((*t)[joint], prev[joint]);
+          } else {
+            (*t)[joint] = std::min((*t)[joint], prev[joint]);
+          }
+        };
+        axis(kIdxYaw, j4_dir_.waist_yaw_sign, j4_dir_.waist_yaw_anchor_rad);
+        axis(arm_ + 3, j4_dir_.elbow_sign, j4_dir_.elbow_anchor_rad);
+      };
+      for (int n = 0; n < 6; ++n) {
+        const double err0 = pos_err(q, tgt);
+        if (err0 <= tgt.tol) {
+          break;
+        }
+        Vec18 best = q;
+        double best_err = err0;
+        auto trial_step = [&](double d0, double d1, double pitch_keep) {
+          Vec18 t = q;
+          t[0] += d0;
+          t[1] += d1;
+          clamp_waist(&t, pitch_keep);
+          hold_direction(&t);
+          if (!boxed(t)) {
+            return;
+          }
+          seed_ik(&t, tgt, t, 8, 80.0, -1.0);
+          hold_direction(&t);
+          if (!boxed(t) || !endpoint_drop_holds(t) || !endpoint_ori_holds(t, tgt)) {
+            return;
+          }
+          const double e = pos_err(t, tgt);
+          if (e + 1e-4 < best_err) {
+            best_err = e;
+            best = std::move(t);
+          }
+        };
+        const double pitches[] = {pitch0, pitch0 + 0.03, pitch0 - 0.03};
+        for (double pitch_keep : pitches) {
+          if (std::abs(pitch_keep) > pitch_envelope() + 1e-6) {
+            continue;
+          }
+          for (double s : {0.04, 0.02, 0.01}) {
+            trial_step(s, 0.0, pitch_keep);
+            trial_step(-s, 0.0, pitch_keep);
+            trial_step(0.0, s, pitch_keep);
+            trial_step(0.0, -s, pitch_keep);
+            trial_step(s, -s, pitch_keep);
+            trial_step(-s, s, pitch_keep);
+          }
+          if (best_err + 1e-4 < err0) {
+            break;
+          }
+        }
+        if (best_err + 1e-4 >= err0) {
+          break;
+        }
+        q = best;
+      }
+    }
+    bool waist_moved = false;
+    if (waist_z_locked_ && backup.size() == knots->size()) {
+      for (int k : {1, K - 1}) {
+        if ((backup[static_cast<std::size_t>(k)].head<3>() -
+             (*knots)[static_cast<std::size_t>(k)].head<3>())
+                .norm() > 1e-5) {
+          waist_moved = true;
+        }
+      }
+    }
+    if (waist_moved) {
+      auto store3 = [](double* dst, const Vec18& q) {
+        dst[0] = q[0];
+        dst[1] = q[1];
+        dst[2] = q[2];
+      };
+      const bool prep_seg = waist_z_.s1 <= waist_z_.s_prep + 1e-6;
+      if (prep_seg) {
+        store3(waist_z_.q_prep, knots->back());
+      } else {
+        store3(waist_z_.q_prep, knots->front());
+        store3(waist_z_.q_tip, knots->back());
+      }
+      for (int k = 1; k + 1 < K; ++k) {
+        const double u = static_cast<double>(k) / static_cast<double>(K - 1);
+        const double s = waist_z_.s0 + u * (waist_z_.s1 - waist_z_.s0);
+        double j1 = 0.0;
+        double j2 = 0.0;
+        double j3 = 0.0;
+        sample_waist_z(waist_z_, s, &j1, &j2, &j3);
+        Vec18& q = (*knots)[static_cast<std::size_t>(k)];
+        q[0] = j1;
+        q[1] = j2;
+        q[2] = j3;
+        if (tracks_cartesian_knot(targets[static_cast<std::size_t>(k)])) {
+          seed_ik(&q, targets[static_cast<std::size_t>(k)], q, 12, 80.0, -1.0);
+        }
+      }
+    }
+    bool in_box = true;
+    for (const Vec18& q : *knots) {
+      if (!boxed(q)) {
+        in_box = false;
+        break;
+      }
+    }
+    if (!in_box || !curve_drop_holds(*knots, targets) ||
+        end_err(*knots) > end_err(backup) + 1e-4) {
+      *knots = backup;
+      waist_z_ = waist_backup;
+    }
+    project_j4_direction(knots);
+    regrasp_arm_holding_j4(knots, targets);
+    in_box = true;
+    for (const Vec18& q : *knots) {
+      if (!boxed(q)) {
+        in_box = false;
+        break;
+      }
+    }
+    if (!in_box || !curve_drop_holds(*knots, targets) ||
+        end_err(*knots) > end_err(backup) + 1e-4) {
+      *knots = backup;
+      waist_z_ = waist_backup;
     }
   }
 
@@ -1623,9 +2505,16 @@ class V2Solver {
     std::string why;
     if (!accept_knots(*knots, targets, &why, 0.0)) {
       if (accept_knots(after_ik, targets, &why, 0.0)) {
-        *knots = std::move(after_ik);
+        *knots = after_ik;
       } else if (before_ok) {
-        *knots = std::move(backup);
+        *knots = backup;
+      }
+    }
+    if (!curve_drop_holds(*knots, targets)) {
+      if (curve_drop_holds(after_ik, targets)) {
+        *knots = after_ik;
+      } else {
+        *knots = backup;
       }
     }
   }
@@ -1654,7 +2543,7 @@ class V2Solver {
         const double axis =
             (tgt.p - pose.col(3).head<3>()).cwiseAbs().maxCoeff();
         double oe = 0.0;
-        if (tgt.ori && tgt.stage_endpoint) {
+        if (tgt.ori) {
           oe = ori_error_xyzw(tgt.quat,
                               rot_to_quat_xyzw(pose.block<3, 3>(0, 0)))
                    .norm();
@@ -1662,15 +2551,11 @@ class V2Solver {
         const bool tight =
             tgt.stage_endpoint
                 ? (axis <= end_row_tol_m(tgt.tol) && oe <= 0.5 * tgt.ori_tol)
-                : (err <= 0.5 * tgt.tol);
+                : (err <= 0.5 * tgt.tol && oe <= 0.5 * tgt.ori_tol);
         if (tight) {
           continue;
         }
-        KnotTarget ik_tgt = tgt;
-        if (!ik_tgt.stage_endpoint) {
-          ik_tgt.ori = false;
-        }
-        seed_ik(&qk, ik_tgt, qk, tgt.stage_endpoint ? 24 : 8, waist_w,
+        seed_ik(&qk, tgt, qk, tgt.stage_endpoint ? 24 : 8, waist_w,
                 std::max(0.0, weights_.j4_twist));
       }
     }
@@ -1764,6 +2649,7 @@ class V2Solver {
                 std::clamp((pe - sg.a).dot(ab) / ab2, 0.0, 1.0);
             tgt.p = sg.a + tt * ab;
             tgt.quat = quat_slerp_xyzw(sg.qa, sg.qb, tt);
+            tgt.ori = false;
             (*targets)[static_cast<std::size_t>(k)] = tgt;
           }
           tgt.ori = false;
@@ -1916,6 +2802,13 @@ class V2Solver {
           }
         }
       } else if (tgt.geometry == TaskGeometry::Lin) {
+        if (tgt.ori &&
+            !(ori_error_xyzw(tgt.quat,
+                              rot_to_quat_xyzw(pose.block<3, 3>(0, 0)))
+                  .norm() <= tgt.ori_tol)) {
+          *why = "unified_ik:lin_orientation";
+          return false;
+        }
         const double ct = cross_track_to_stage(pe, tgt.stage_index);
         const double lim =
             mid_admit_m > 0.0 ? mid_admit_m : kDefaultLinRunwaySoftM;
@@ -1998,15 +2891,20 @@ class V2Solver {
     const double pitch_target = descent_pitch_target();
     const double ep = pitch_target - pitch;
 
-    constexpr double wz = 12.0;
+    constexpr double wz = 14.0;
     constexpr double wp = 3.0;
+  // While Body_Link is still above the stage height target, suppress comfort
+  // pitch so GN / height_coop cannot trade away Z progress.
+    const double wp_eff = (ez < -0.004) ? 0.0 : wp;
 
     Eigen::VectorXd g = Eigen::VectorXd::Zero(na);
     for (int i = 0; i < na; ++i) {
       const int ai = active_[static_cast<std::size_t>(i)];
-      if (ai < kNWaist) {
+      if (ai < 3) {
         g[i] += wz * Jb(2, ai) * ez;
-        g[i] += wp * ep;
+      }
+      if (ai < 3 && wp_eff > 0.0) {
+        g[i] += wp_eff * ep;
       }
     }
     Eigen::VectorXd dq = P * g;
@@ -2026,7 +2924,7 @@ class V2Solver {
 
   void seed_ik(Vec18* q, const KnotTarget& tgt, const Vec18& anchor,
                int iters, double waist_anchor_w = 0.4,
-               double yaw_anchor_w = -1.0) const {
+               double yaw_anchor_w = -1.0, double position_goal_m = 0.0) const {
     // 6D damped IK seed: position AND (when the stage asks for it) the
     // slerped orientation. A position-only seed can strand the wrist in a
     // branch from which the GN solve cannot reach the endpoint orientation
@@ -2034,10 +2932,21 @@ class V2Solver {
     // arm motion when the waist is already against a hard wall.
     // yaw_anchor_w >= 0 overrides waist_anchor_w for J4 only (Mild uses the
     // same j4_twist weight as GN); <0 keeps waist_w for all waist axes.
+    // J5 may travel inside the start→tip interval. It may not pass the tip
+    // and come back. The waist and the other arm joints keep the pose.
+    Vec18 chord_anchor = anchor;
+    if (j4_dir_.arm_chord) {
+      clamp_work_arm_chord(j4_dir_, arm_, &chord_anchor);
+      clamp_work_arm_chord(j4_dir_, arm_, q);
+    }
     const int na = static_cast<int>(active_.size());
     const bool ori_now = tgt.ori;
     const double ori_goal = 0.5 * tgt.ori_tol;
+    const double goal = position_goal_m > 0.0 ? position_goal_m : 0.5 * min_tol();
     for (int it = 0; it < iters; ++it) {
+      if (deadline_hit()) {
+        return;
+      }
       const auto pose = kin_.fk(*q, frame_);
       const Vec3 ep = tgt.p - pose.col(3).head<3>();
       Vec3 eo = Vec3::Zero();
@@ -2046,7 +2955,7 @@ class V2Solver {
                             rot_to_quat_xyzw(pose.block<3, 3>(0, 0)));
       }
       const double base = ep.norm();
-      if (base <= 0.5 * min_tol() && (!ori_now || eo.norm() <= ori_goal)) {
+      if (base <= goal && (!ori_now || eo.norm() <= ori_goal)) {
         break;
       }
       const double merit =
@@ -2061,8 +2970,10 @@ class V2Solver {
             (ai == kIdxYaw && yaw_anchor_w >= 0.0)
                 ? yaw_anchor_w
                 : ((ai < kNWaist) ? waist_anchor_w : w_arm_anchor);
-        g[i] = kWPos * J.col(ai).head<3>().dot(ep) +
-               w_anchor * (anchor[ai] - (*q)[ai]);
+        g[i] = kWPos * J.col(ai).head<3>().dot(ep);
+        if (position_goal_m <= 0.0) {
+          g[i] += w_anchor * (chord_anchor[ai] - (*q)[ai]);
+        }
         if (ori_now) {
           g[i] += kWOri * J.col(ai).tail<3>().dot(eo);
         }
@@ -2110,10 +3021,11 @@ class V2Solver {
                     : 0.0;
         const double trial_merit =
             kWPos * err * err + (ori_now ? kWOri * oe * oe : 0.0);
-        const double need = base <= 2.0 * min_tol()
-                                ? 1e-4
-                                : std::max(2e-4, 0.2 * (base - 0.5 * min_tol()));
-        if ((err <= 0.5 * min_tol() && oe <= ori_goal) ||
+        const double resolution = position_goal_m > 0.0 ? 1e-6 : 1e-4;
+        const double need = base <= 4.0 * goal
+                                ? resolution
+                                : std::max(2.0 * resolution, 0.2 * (base - goal));
+        if ((err <= goal && oe <= ori_goal) ||
             trial_merit <= merit - kWPos * need * need) {
           Vec18 saved = trial;
           apply_descent_waist_nullspace(&trial, J);
@@ -2124,6 +3036,7 @@ class V2Solver {
           } else {
             *q = saved;
           }
+          clamp_work_arm_chord(j4_dir_, arm_, q);
           improved = true;
           break;
         }
@@ -2143,8 +3056,74 @@ class V2Solver {
         *q = saved;
       }
     }
+    if (ori_now) {
+      const auto pose = kin_.fk(*q, frame_);
+      const double oe = ori_error_xyzw(
+                            tgt.quat,
+                            rot_to_quat_xyzw(pose.block<3, 3>(0, 0)))
+                            .norm();
+      if (oe > tgt.ori_tol) {
+        Vec18 saved = *q;
+        for (int it = 0; it < 6; ++it) {
+          const auto pose_it = kin_.fk(*q, frame_);
+          const Vec3 eo = ori_error_xyzw(
+              tgt.quat, rot_to_quat_xyzw(pose_it.block<3, 3>(0, 0)));
+          const Mat6x18 J0 = kin_.jacobian_spatial(*q, frame_);
+          Eigen::MatrixXd Ho(3, na);
+          Eigen::VectorXd go(na);
+          go.setZero();
+          for (int i = 0; i < na; ++i) {
+            const int ai = active_[static_cast<std::size_t>(i)];
+            go[i] = kWOri * J0.col(ai).tail<3>().dot(eo);
+            Ho.col(i) = kWOri * J0.col(ai).tail<3>();
+          }
+          Eigen::Matrix3d jjt = Ho * Ho.transpose();
+          jjt.diagonal().array() += 1e-4;
+          const Eigen::VectorXd step =
+              Ho.transpose() * jjt.ldlt().solve(Ho * go);
+          const double peak = step.cwiseAbs().maxCoeff();
+          const double scale = peak > 0.02 ? 0.02 / peak : 1.0;
+          for (int i = 0; i < na; ++i) {
+            (*q)[active_[static_cast<std::size_t>(i)]] += scale * step[i];
+          }
+          clamp_hard(q);
+          pull_pitch(q);
+          clamp_work_arm_chord(j4_dir_, arm_, q);
+          if (ori_error_xyzw(
+                  tgt.quat,
+                  rot_to_quat_xyzw(
+                      kin_.fk(*q, frame_).block<3, 3>(0, 0)))
+                  .norm() <= tgt.ori_tol) {
+            break;
+          }
+        }
+        const auto pose2 = kin_.fk(*q, frame_);
+        const double oe2 = ori_error_xyzw(
+                               tgt.quat,
+                               rot_to_quat_xyzw(pose2.block<3, 3>(0, 0)))
+                               .norm();
+        const double pe2 = (tgt.p - pose2.col(3).head<3>()).norm();
+        if (oe2 > tgt.ori_tol || pe2 > std::max(tgt.tol, min_tol()) * 1.05) {
+          *q = saved;
+        }
+      }
+    }
     repair_com(q, tgt.p);
+    if (j4_dir_.active) {
+      auto hold = [&](int joint, int sign, double action_anchor) {
+        if (sign == 0) {
+          (*q)[joint] = action_anchor;
+        } else if (sign > 0) {
+          (*q)[joint] = std::max((*q)[joint], anchor[joint]);
+        } else if (sign < 0) {
+          (*q)[joint] = std::min((*q)[joint], anchor[joint]);
+        }
+      };
+      hold(kIdxYaw, j4_dir_.waist_yaw_sign, j4_dir_.waist_yaw_anchor_rad);
+      hold(arm_ + 3, j4_dir_.elbow_sign, j4_dir_.elbow_anchor_rad);
+    }
     pin_j4(q);
+    clamp_work_arm_chord(j4_dir_, arm_, q);
   }
 
   void repair_com(Vec18* q, const Vec3& p_des) const {
@@ -2232,7 +3211,7 @@ class V2Solver {
         const double viol = std::max(0.0, e - tgt.tol);
         pos += 1.0e6 * viol * viol;
       }
-      if (tgt.ori && tgt.stage_endpoint) {
+      if (tgt.ori) {
         const Vec3 eo = ori_error_xyzw(
             tgt.quat, rot_to_quat_xyzw(pose.block<3, 3>(0, 0)));
         pos += (kWOri / kWPos) * eo.squaredNorm();
@@ -2361,6 +3340,12 @@ class V2Solver {
           }
         }
       } else if (tgt.geometry == TaskGeometry::Lin) {
+        if (tgt.ori &&
+            !(ori_error_xyzw(tgt.quat,
+                              rot_to_quat_xyzw(pose.block<3, 3>(0, 0)))
+                  .norm() <= tgt.ori_tol)) {
+          return false;
+        }
         const double ct = cross_track_to_stage(pe, tgt.stage_index);
         if (ct > kDefaultLinRunwaySoftM) {
           return false;
@@ -2481,6 +3466,79 @@ class V2Solver {
     }
   }
 
+  // Arm IK with waist J4 and the working elbow held at their current values.
+  void regrasp_arm_holding_j4(JointCurve* knots,
+                              const std::vector<KnotTarget>& targets) {
+    if (knots == nullptr || knots->size() < 2 || targets.size() != knots->size()) {
+      return;
+    }
+    const std::vector<int> saved = active_;
+    active_.clear();
+    for (int j = 0; j < kNArm; ++j) {
+      if (j == 3 || (wrist_held_ && j >= 5)) {
+        continue;
+      }
+      active_.push_back(arm_ + j);
+    }
+    const int K = static_cast<int>(knots->size());
+    for (int pass = 0; pass < 2; ++pass) {
+      for (int k = 1; k < K; ++k) {
+        const KnotTarget& tgt = targets[static_cast<std::size_t>(k)];
+        if (!tracks_cartesian_knot(tgt)) {
+          continue;
+        }
+        if (!tgt.stage_endpoint && tgt.geometry != TaskGeometry::Lin) {
+          continue;
+        }
+        Vec18& q = (*knots)[static_cast<std::size_t>(k)];
+        const Vec18 held = q;
+        const double err0 = (tgt.p - kin_.fk_pos(q, frame_)).norm();
+        seed_ik(&q, tgt, held, 16, 80.0, -1.0);
+        q[kIdxYaw] = held[kIdxYaw];
+        q[arm_ + 3] = held[arm_ + 3];
+        q.head<3>() = held.head<3>();
+        if ((tgt.p - kin_.fk_pos(q, frame_)).norm() > err0 + 1e-4) {
+          q = held;
+        }
+      }
+    }
+    active_ = saved;
+  }
+
+  void project_j4_direction(JointCurve* knots) const {
+    if (knots == nullptr || knots->size() < 2) {
+      return;
+    }
+    if (j4_dir_.arm_chord) {
+      for (Vec18& q : *knots) {
+        clamp_work_arm_chord(j4_dir_, arm_, &q);
+      }
+    }
+    if (!j4_dir_.active) {
+      return;
+    }
+    auto project = [&](int joint, int sign, double anchor) {
+      if (sign == 0) {
+        for (auto& q : *knots) {
+          q[joint] = anchor;
+        }
+        return;
+      }
+      double prev = (*knots)[0][joint];
+      for (std::size_t k = 1; k < knots->size(); ++k) {
+        double& v = (*knots)[k][joint];
+        if (sign > 0) {
+          v = std::max(v, prev);
+        } else {
+          v = std::min(v, prev);
+        }
+        prev = v;
+      }
+    };
+    project(kIdxYaw, j4_dir_.waist_yaw_sign, j4_dir_.waist_yaw_anchor_rad);
+    project(arm_ + 3, j4_dir_.elbow_sign, j4_dir_.elbow_anchor_rad);
+  }
+
   void gn_phase(JointCurve* knots, const std::vector<KnotTarget>& targets,
                 bool use_cost, int max_iters) {
     const int K = static_cast<int>(knots->size());
@@ -2488,8 +3546,9 @@ class V2Solver {
     if (K < 2 || na < 1 || max_iters <= 0) {
       return;
     }
+    project_j4_direction(knots);
     const int nvar = (K - 1) * na;
-    const bool waist_rows = !task_.waist_locked;
+    const bool waist_rows = !task_.waist_locked && !waist_z_locked_;
     int nin = 0;
     for (int k = 1; k < K; ++k) {
       if (waist_rows) {
@@ -2499,6 +3558,19 @@ class V2Solver {
         nin += 3;  // TCP stage target rows
         if (targets[static_cast<std::size_t>(k)].ori) {
           nin += 3;  // orientation stage target rows
+        }
+      }
+    }
+    const int j4_waist_ai = active_index_of(active_, kIdxYaw);
+    const int j4_elbow_ai = active_index_of(active_, arm_ + 3);
+    if (j4_dir_.active) {
+      for (int k = 1; k < K; ++k) {
+        (void)k;
+        if (j4_dir_.waist_yaw_sign != 0) {
+          ++nin;
+        }
+        if (j4_dir_.elbow_sign != 0) {
+          ++nin;
         }
       }
     }
@@ -2549,7 +3621,7 @@ class V2Solver {
         const int col = (k - 1) * na;
         if (tracks_cartesian_knot(tgt)) {
           const Vec3 ep = tgt.p - pose.col(3).head<3>();
-          const bool ori_now = tgt.ori && tgt.stage_endpoint;
+          const bool ori_now = tgt.ori;
           Vec3 eo = Vec3::Zero();
           if (ori_now) {
             eo = ori_error_xyzw(tgt.quat,
@@ -2610,6 +3682,49 @@ class V2Solver {
           lb[(k - 1) * na + i] = rec_lo_[j] - q[j];
           ub[(k - 1) * na + i] = rec_hi_[j] - q[j];
         }
+        if (j4_dir_.active) {
+          auto tighten_hold = [&](int ai, int joint, int sign,
+                                  double anchor) {
+            if (ai < 0 || sign != 0) {
+              return;
+            }
+            const double slack = kJ4ActionFoldMaxRad;
+            const int col = (k - 1) * na + ai;
+            lb[col] = std::max(lb[col], anchor - slack - q[joint]);
+            ub[col] = std::min(ub[col], anchor + slack - q[joint]);
+          };
+          tighten_hold(j4_waist_ai, kIdxYaw, j4_dir_.waist_yaw_sign,
+                       j4_dir_.waist_yaw_anchor_rad);
+          tighten_hold(j4_elbow_ai, arm_ + 3, j4_dir_.elbow_sign,
+                       j4_dir_.elbow_anchor_rad);
+        }
+        if (j4_dir_.arm_chord) {
+          for (int rel : {4, 5, 6}) {
+            if (rel == 5 && !j4_dir_.chord_j6) {
+              continue;
+            }
+            if (rel == 6 && !j4_dir_.chord_j7) {
+              continue;
+            }
+            const int joint = arm_ + rel;
+            const int ai = active_index_of(active_, joint);
+            if (ai < 0) {
+              continue;
+            }
+            const double lo =
+                std::min(j4_dir_.q_chord_a[joint], j4_dir_.q_chord_b[joint]);
+            const double hi =
+                std::max(j4_dir_.q_chord_a[joint], j4_dir_.q_chord_b[joint]);
+            const int col = (k - 1) * na + ai;
+            lb[col] = std::max(lb[col], lo - q[joint]);
+            ub[col] = std::min(ub[col], hi - q[joint]);
+            if (lb[col] > ub[col]) {
+              const double mid = 0.5 * (lo + hi) - q[joint];
+              lb[col] = mid;
+              ub[col] = mid;
+            }
+          }
+        }
       }
       C.setZero();
       // Recovery envelope: a start already outside the cap may keep |start|,
@@ -2661,6 +3776,35 @@ class V2Solver {
             row += 3;
           }
         }
+      }
+      if (j4_dir_.active) {
+        auto add_mono_row = [&](int joint, int ai, int sign) {
+          if (ai < 0 || sign == 0) {
+            return;
+          }
+          for (int k = 1; k < K; ++k) {
+            const Vec18& qk = (*knots)[static_cast<std::size_t>(k)];
+            const Vec18& qkm = (*knots)[static_cast<std::size_t>(k - 1)];
+            if (sign > 0) {
+              if (k >= 2) {
+                C(row, (k - 2) * na + ai) = -1.0;
+              }
+              C(row, (k - 1) * na + ai) = 1.0;
+              l[row] = qkm[joint] - qk[joint];
+              u[row] = 1e9;
+            } else {
+              if (k >= 2) {
+                C(row, (k - 2) * na + ai) = 1.0;
+              }
+              C(row, (k - 1) * na + ai) = -1.0;
+              l[row] = qk[joint] - qkm[joint];
+              u[row] = 1e9;
+            }
+            ++row;
+          }
+        };
+        add_mono_row(kIdxYaw, j4_waist_ai, j4_dir_.waist_yaw_sign);
+        add_mono_row(arm_ + 3, j4_elbow_ai, j4_dir_.elbow_sign);
       }
 
       dq.setZero();
@@ -2975,6 +4119,34 @@ class V2Solver {
       pull_pitch(&q);
       pin_j4(&q);
     }
+    project_j4_direction(knots);
+  }
+
+  // Both J4 axes stay between the last accepted sample and the fixed right node.
+  // Sign 0 keeps the action-start branch. A sign pulls the box off the anchor.
+  void clamp_j4_to_span(Vec18* q, const Vec18& prev, const Vec18& right) const {
+    auto axis = [&](int joint, bool have_sign, int sign, double anchor) {
+      if (have_sign && sign == 0) {
+        (*q)[joint] = anchor;
+        return;
+      }
+      double lo = std::min(prev[joint], right[joint]);
+      double hi = std::max(prev[joint], right[joint]);
+      if (have_sign && sign > 0) {
+        lo = std::max(lo, anchor);
+      } else if (have_sign && sign < 0) {
+        hi = std::min(hi, anchor);
+      }
+      if (!(lo <= hi)) {
+        (*q)[joint] = prev[joint];
+        return;
+      }
+      (*q)[joint] = std::clamp((*q)[joint], lo, hi);
+    };
+    axis(kIdxYaw, j4_dir_.active, j4_dir_.waist_yaw_sign,
+         j4_dir_.waist_yaw_anchor_rad);
+    axis(arm_ + 3, j4_dir_.active, j4_dir_.elbow_sign, j4_dir_.elbow_anchor_rad);
+    clamp_work_arm_chord(j4_dir_, arm_, q);
   }
 
   bool densify(const JointCurve& knots, JointCurve* samples,
@@ -2991,18 +4163,25 @@ class V2Solver {
       *why = "unified_ik";
       return false;
     }
+    JointCurve knot_curve = knots;
+    if (waist_z_locked_) {
+      for (int k = 0; k < K; ++k) {
+        stamp_waist(&knot_curve[static_cast<std::size_t>(k)],
+                    waist_progress(k, K));
+      }
+    }
     boundaries->reserve(stages_.size());
     std::vector<Vec3, Eigen::aligned_allocator<Vec3>> knot_tcp(
         static_cast<std::size_t>(K));
     for (int k = 0; k < K; ++k) {
       knot_tcp[static_cast<std::size_t>(k)] =
-          kin_.fk_pos(knots[static_cast<std::size_t>(k)], frame_);
+          kin_.fk_pos(knot_curve[static_cast<std::size_t>(k)], frame_);
     }
     std::vector<int> n_span(static_cast<std::size_t>(K - 1), 1);
     int demand = 1;  // include start knot
     for (int k = 0; k + 1 < K; ++k) {
-      const Vec18& qa = knots[static_cast<std::size_t>(k)];
-      const Vec18& qb = knots[static_cast<std::size_t>(k + 1)];
+      const Vec18& qa = knot_curve[static_cast<std::size_t>(k)];
+      const Vec18& qb = knot_curve[static_cast<std::size_t>(k + 1)];
       const double tcp_dist =
           (knot_tcp[static_cast<std::size_t>(k + 1)] -
            knot_tcp[static_cast<std::size_t>(k)])
@@ -3026,30 +4205,32 @@ class V2Solver {
       return false;
     }
     samples->reserve(static_cast<std::size_t>(demand));
-    samples->push_back(knots.front());
+    samples->push_back(knot_curve.front());
     const double densify_waist_w = waist_near_hard_wall() ? 80.0 : 0.4;
     for (int k = 0; k + 1 < K; ++k) {
-      const Vec18& qa = knots[static_cast<std::size_t>(k)];
-      const Vec18& qb = knots[static_cast<std::size_t>(k + 1)];
+      const Vec18& qa = knot_curve[static_cast<std::size_t>(k)];
+      const Vec18& qb = knot_curve[static_cast<std::size_t>(k + 1)];
       const int n = n_span[static_cast<std::size_t>(k)];
       const bool lin_span = tracks_cartesian_span(k);
       const int sid = span_stage(k);
       for (int i = 1; i <= n; ++i) {
+        if (deadline_hit()) {
+          *why = "deadline";
+          return false;
+        }
+        // Coarse knots and the PREP/LIN seam are reused, not re-solved.
+        if (i == n) {
+          samples->push_back(qb);
+          continue;
+        }
         const double t = static_cast<double>(i) / static_cast<double>(n);
         Vec18 q = (1.0 - t) * qa + t * qb;
-        // LIN span: joint lerp and coarse interior knots may sit off the
-        // tube (10 mm admit). Project position onto the segment; keep
-        // orientation only at stage endpoints.
-        bool lin_stage_end = false;
-        if (lin_span && i == n) {
-          for (int ke : knot_of_stage_) {
-            if (ke == k + 1) {
-              lin_stage_end = true;
-              break;
-            }
-          }
+        if (waist_z_locked_) {
+          stamp_waist(&q, waist_s_at_knot_progress(k, K, t));
         }
-        if (lin_span && !lin_stage_end) {
+        const Vec18& prev = samples->back();
+        clamp_j4_to_span(&q, prev, qb);
+        if (lin_span) {
           const StageGeom& sg = stages_[static_cast<std::size_t>(sid)];
           const Vec3 pe = kin_.fk_pos(q, frame_);
           const double admit = 0.85 * kDefaultLinRunwaySoftM;
@@ -3069,10 +4250,14 @@ class V2Solver {
             nt.ori_tol = sg.ori_tol;
             nt.geometry = TaskGeometry::Lin;
             nt.stage_index = sid;
-            const Vec18 ik_anchor = q;
-            seed_ik(&q, nt, ik_anchor, 28, densify_waist_w,
-                    densify_j4_yaw_anchor_w());
-            clamp_densify_j4_to_lerp(&q, ik_anchor, nt);
+            const Vec18 lerp_q = q;
+            seed_ik(&q, nt, lerp_q, 20, densify_waist_w, 40.0);
+            clamp_j4_to_span(&q, prev, qb);
+            if (!knot_densify_sample_ok(q, nt)) {
+              q = lerp_q;
+              seed_ik(&q, nt, lerp_q, 12, densify_waist_w, 80.0);
+              clamp_j4_to_span(&q, prev, qb);
+            }
             if (!knot_densify_sample_ok(q, nt)) {
               std::ostringstream os;
               os << "densify:lin_projection:span=" << k << ":i=" << i
@@ -3081,6 +4266,9 @@ class V2Solver {
               return false;
             }
           }
+        }
+        if (waist_z_locked_) {
+          stamp_waist(&q, waist_s_at_knot_progress(k, K, t));
         }
         samples->push_back(q);
       }
@@ -3192,7 +4380,10 @@ class V2Solver {
         const std::size_t seg =
             stage_for_sample_span(i, nstage, boundaries);
         const bool lin = stages_[seg].geo == TaskGeometry::Lin;
-        Vec18 mid = 0.5 * ((*samples)[i] + (*samples)[i + 1]);
+        const Vec18& left_q = (*samples)[i];
+        const Vec18& right_q = (*samples)[i + 1];
+        Vec18 mid = 0.5 * (left_q + right_q);
+        clamp_j4_to_span(&mid, left_q, right_q);
         pin_j4(&mid);
         if (lin && tcp_bad) {
           const StageGeom& sg = stages_[seg];
@@ -3213,13 +4404,19 @@ class V2Solver {
           nt.geometry = TaskGeometry::Lin;
           nt.stage_index = static_cast<int>(seg);
           const double ww = waist_near_hard_wall() ? 80.0 : 0.4;
-          const Vec18 ik_anchor = mid;
-          seed_ik(&mid, nt, ik_anchor, j4_pinned_ ? 36 : 24, ww,
-                  densify_j4_yaw_anchor_w());
-          clamp_densify_j4_to_lerp(&mid, ik_anchor, nt);
+          const Vec18 lerp_q = mid;
+          seed_ik(&mid, nt, lerp_q, j4_pinned_ ? 24 : 16, ww, 40.0);
+          clamp_j4_to_span(&mid, left_q, right_q);
           if (!knot_densify_sample_ok(mid, nt)) {
-            mid = 0.5 * ((*samples)[i] + (*samples)[i + 1]);
-            pin_j4(&mid);
+            mid = lerp_q;
+            seed_ik(&mid, nt, lerp_q, 12, ww, 80.0);
+            clamp_j4_to_span(&mid, left_q, right_q);
+          }
+          if (!knot_densify_sample_ok(mid, nt)) {
+            if (why != nullptr) {
+              *why = "hermite_span_direction";
+            }
+            return false;
           }
         }
         samples->insert(samples->begin() + static_cast<std::ptrdiff_t>(i + 1),
@@ -3292,8 +4489,16 @@ class V2Solver {
   }
 
   void clamp_hard(Vec18* q) const {
+    const double w0 = (*q)[0];
+    const double w1 = (*q)[1];
+    const double w2 = (*q)[2];
     for (int j = 0; j < kNDof; ++j) {
       (*q)[j] = std::clamp((*q)[j], rec_lo_[j], rec_hi_[j]);
+    }
+    if (waist_z_locked_) {
+      (*q)[0] = w0;
+      (*q)[1] = w1;
+      (*q)[2] = w2;
     }
   }
 
@@ -3314,6 +4519,9 @@ class V2Solver {
   }
 
   void pull_pitch(Vec18* q) const {
+    if (waist_z_locked_) {
+      return;
+    }
     if (!(policy_.torso_pitch_max_rad > 0.0)) {
       return;
     }
@@ -3343,8 +4551,10 @@ class V2Solver {
 
   const Kinematics& kin_;
   const WholeBodyGuards* guards_;
+  const CollisionSpec* collision_ = nullptr;
   MotionTask task_;
   MotionConstraintPolicy policy_;
+  MotionConstraintPolicy execution_policy_;
   TrajectoryCostWeights weights_;
   double deadline_ms_ = 0.0;
   std::chrono::steady_clock::time_point t0_;
@@ -3372,15 +4582,23 @@ class V2Solver {
   int retry_count_ = 0;
   std::string retry_reason_;
   double coordinated_drop_frac_ = 0.0;
+  bool waist_z_locked_ = false;
+  ShortDescentFold short_descent_fold_ = ShortDescentFold::None;
+  WaistZPath waist_z_;
   PathQualityMetrics chosen_quality_;
   int iterations_ = 0;
-  bool deadline_hit_ = false;
   double seed_ik_ms_ = 0.0;
   double sqp_ms_ = 0.0;
   double densify_ms_ = 0.0;
   double time_law_ms_ = 0.0;
   double certify_ms_ = 0.0;
   JointCurve samples_;
+  bool samples_only_ = false;
+  double torso_rise_share_ = 0.0;
+  bool wrist_held_ = false;
+  bool small_yaw_descent_ = false;
+  bool wrist_band_active_ = false;
+  mutable bool deadline_hit_ = false;
   bool j4_pinned_ = false;
   double j4_pin_q_ = 0.0;
   std::string j4_release_reason_;
@@ -3390,17 +4608,574 @@ class V2Solver {
   static constexpr int kMaxLinBoostHold = 3;
   bool layout_dense_retry_ = false;
   std::string j4_hold_probe_;
+  J4ActionDirection j4_dir_{};
   const char* gn_trace_tag_ = "main";
 };
 
+// Measures the shape-preserving execution curve from its control points. Each
+// yaw span stays within its two endpoints, so travel and peak are unchanged
+// by the time law.
+struct YawMotion {
+  double peak = 0.0;
+  double fold = 0.0;
+};
+
+YawMotion yaw_motion(const FastPlanResult& plan) {
+  YawMotion m;
+  const auto& samples = plan.package.samples;
+  for (const Vec18& q : samples) {
+    m.peak = std::max(m.peak, std::abs(q[kIdxYaw] - samples.front()[kIdxYaw]));
+  }
+  m.fold = joint_path_foldback_rad(samples, kIdxYaw);
+  return m;
+}
+
+// For a long descending LIN, compare the existing plan to one that shares more
+// drop with the waist and gives yaw a smaller search interval.
+void prefer_quiet_long_descent(
+    const Kinematics& kin, const WholeBodyGuards* guards,
+    const CollisionSpec* collision, const MotionTask& task,
+    const RobotState& state, const MotionConstraintPolicy& policy,
+    const TrajectoryCostWeights& weights, double remaining_ms,
+    FastPlanResult& current) {
+  if (!policy.yaw_limited || !state.fresh || !state.q.allFinite() ||
+      task.stages.size() != 1 ||
+      task.waist_locked || task.j4_action_dir.active || !task.seed_knots.empty() ||
+      task.stages.front().geometry != TaskGeometry::Lin ||
+      !task.stages.front().has_orientation ||
+      kin.fk_pos(state.q, task.frame).z() - task.stages.front().position.z() <= 0.25) {
+    return;
+  }
+  const double yaw_search = (2.0 / 3.0) * policy.yaw_abs_max_rad;
+  const auto yaw = yaw_motion(current);
+  constexpr double kQuietTrialBudgetMs = 450.0;
+  const double budget = remaining_ms < 0.0
+      ? kQuietTrialBudgetMs : std::min(kQuietTrialBudgetMs, remaining_ms);
+  if (yaw.peak <= yaw_search || budget < 120.0) {
+    return;
+  }
+
+  const auto start = std::chrono::steady_clock::now();
+  constexpr double kQuietDescentShare = 0.54;
+  MotionTask trial_task = task;
+  trial_task.q = state.q;
+  if (!build_shared_z_waist_path(kin, trial_task, policy, kZSquatPrepShare,
+                                 kQuietDescentShare, 0.0,
+                                 &trial_task.waist_z, nullptr)) {
+    return;
+  }
+  trial_task.torso_drop_frac = -1.0;
+  const auto elapsed_ms = [&] {
+    return std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count();
+  };
+  const WaistZPath original = trial_task.waist_z;
+  // With a single endpoint there is no PREP seam; letting the waist start
+  // its fold earlier can avoid the arm having to make up for it late.
+  constexpr double kEarlyProgress = 0.34;
+  constexpr double kEarlyFold = 0.48;
+  trial_task.waist_z.s_prep = kEarlyProgress;
+  for (int j = 0; j < 3; ++j) {
+    trial_task.waist_z.q_prep[j] = original.q_start[j] +
+        kEarlyFold * (original.q_tip[j] - original.q_start[j]);
+  }
+  const int arm = task.left ? kSliceLeft.begin : kSliceRight.begin;
+  for (const bool early : {true, false}) {
+    const double available = remaining_ms < 0.0
+                                 ? budget
+                                 : remaining_ms - elapsed_ms();
+    if (available < 120.0) break;
+    if (!early) trial_task.waist_z = original;
+    auto trial = V2Solver(kin, guards, collision, trial_task, state, policy,
+                          weights, std::min(available, budget), false,
+                          yaw_search).run();
+    if (!trial.ok || trial.duration_s > current.duration_s ||
+        yaw_motion(trial).peak >= yaw.peak) {
+      continue;
+    }
+    const auto folds = [&](const FastPlanResult& r, int j) {
+      return joint_path_foldback_rad(r.package.samples, j);
+    };
+    const int joints[] = {kIdxYaw, arm, arm + 5, arm + 6};
+    if (std::any_of(std::begin(joints), std::end(joints), [&](int j) {
+          return folds(trial, j) > folds(current, j) + kHardBoxSlackRad;
+        })) {
+      continue;
+    }
+    trial.candidate_digest += early ? " | quiet_long_descent=1 early_waist=1"
+                                    : " | quiet_long_descent=1";
+    current = std::move(trial);
+    return;
+  }
+}
+
+FastPlanResult plan_extended_single_descent(
+    const Kinematics& kin, const WholeBodyGuards* guards,
+    const CollisionSpec* collision, const MotionTask& task,
+    const RobotState& state, const MotionConstraintPolicy& policy,
+    const TrajectoryCostWeights& weights, double deadline_ms,
+    FastPlanResult failure) {
+  if (!state.fresh || !state.q.allFinite() || task.stages.size() != 1 ||
+      task.stages.front().geometry != TaskGeometry::Lin ||
+      task.j4_action_dir.active || !task.seed_knots.empty() ||
+      !(policy.torso_pitch_max_rad > 0.0) ||
+      kin.fk_pos(state.q, task.frame).z() - task.stages.front().position.z() <= 0.25) {
+    return failure;
+  }
+  const auto start = std::chrono::steady_clock::now();
+  // Start the fallback with a moderate forward lean. The builder clamps it
+  // to the same envelope used for the rest of the descent.
+  constexpr double kDescentPitch = -21.0 * kPi / 180.0;
+  const double drop_shares[] = {0.36, 0.335};
+  for (double share : drop_shares) {
+    MotionTask candidate = task;
+    candidate.q = state.q;
+    if (!build_single_descent_waist_path(kin, candidate, policy, share, kDescentPitch,
+                                         &candidate.waist_z)) {
+      continue;
+    }
+    const double spent = std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - start).count();
+    const double remaining = deadline_ms < 0.0 ? 450.0 : deadline_ms - spent;
+    if (remaining <= 0.0) {
+      break;
+    }
+    auto plan = V2Solver(kin, guards, collision, candidate, state, policy,
+                         weights, std::min(remaining, 450.0)).run();
+    if (plan.ok) {
+      plan.candidate_digest += " | single_descent_extended_waist=1";
+      return plan;
+    }
+    failure.candidate_digest += " | extended_waist=" + plan.reason;
+  }
+  return failure;
+}
+
+FastPlanResult plan_pose_preserving_rise(
+    const Kinematics& kin, const WholeBodyGuards* guards,
+    const CollisionSpec* collision, const MotionTask& task,
+    const RobotState& state, const MotionConstraintPolicy& policy,
+    const TrajectoryCostWeights& weights, double deadline_ms) {
+  const auto start = std::chrono::steady_clock::now();
+  auto elapsed = [&] {
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - start).count();
+  };
+  auto baseline =
+      V2Solver(kin, guards, collision, task, state, policy, weights, deadline_ms)
+          .run();
+  const double base_ms = elapsed();
+  const auto base_yaw = yaw_motion(baseline);
+  constexpr double kSmallYawRad = 1.0 * kPi / 180.0;
+  constexpr double kSmallFoldRad = 0.25 * kPi / 180.0;
+  if (!baseline.ok || (base_yaw.peak <= kSmallYawRad &&
+                      base_yaw.fold <= kSmallFoldRad)) {
+    return baseline;
+  }
+
+  // Sample the redundancy while the wall budget is still useful. Every trial
+  // starts from the same measured q and retains J4 as an active variable.
+  constexpr double kNearYawRad = 0.25 * kPi / 180.0;
+  constexpr double kTrialBudgetMs = 100.0;
+  const double wider_yaw = std::clamp(
+      0.5 * base_yaw.peak, 2.0 * kPi / 180.0, 6.0 * kPi / 180.0);
+  const double ranges[] = {kNearYawRad, wider_yaw};
+  FastPlanResult preferred;
+  YawMotion preferred_yaw = base_yaw;
+  int trials = 0;
+  std::ostringstream trials_log;
+  trials_log << std::fixed << std::setprecision(3);
+  const double baseline_cycle_s = baseline.duration_s + base_ms * 0.001;
+  for (double range : ranges) {
+    const double remaining = deadline_ms < 0.0 ? kTrialBudgetMs
+                                               : deadline_ms - elapsed();
+    const double budget = std::min(kTrialBudgetMs, remaining - 5.0);
+    if (budget < 15.0) {
+      break;
+    }
+    ++trials;
+    FastPlanResult trial;
+    if (trials == 1) {
+      // Start with a local search whose cost also discourages saturation of
+      // the small yaw corridor. Retiming and certifying use the actual policy.
+      auto local = policy;
+      local.q_min[kIdxYaw] =
+          std::max(policy.q_min[kIdxYaw], state.q[kIdxYaw] - range);
+      local.q_max[kIdxYaw] =
+          std::min(policy.q_max[kIdxYaw], state.q[kIdxYaw] + range);
+      trial = V2Solver(kin, guards, collision, task, state, local, weights,
+                       budget, false, 0.0, 0.0, &policy).run();
+    } else {
+      trial = V2Solver(kin, guards, collision, task, state, policy, weights,
+                       budget, false, range, 0.45).run();
+    }
+    trials_log << " | rise_trial=" << trials
+               << " duration_s=" << trial.duration_s;
+    if (!trial.ok) {
+      trials_log << " reason=" << trial.reason;
+      continue;
+    }
+    const auto yaw = yaw_motion(trial);
+    const double score = yaw.peak + 2.0 * yaw.fold;
+    const double best_score = preferred_yaw.peak + 2.0 * preferred_yaw.fold;
+    if (yaw.peak > range + kHardBoxSlackRad ||
+        yaw.fold > std::max(kSmallFoldRad, base_yaw.fold) ||
+        score >= best_score ||
+        trial.duration_s + elapsed() * 0.001 > baseline_cycle_s) {
+      continue;
+    }
+    preferred = std::move(trial);
+    preferred_yaw = yaw;
+    // A quiet yaw already admitted against the full time law needs no wider
+    // search. It can still move here as required by the Cartesian task.
+    if (yaw.peak <= kSmallYawRad && yaw.fold <= kSmallFoldRad) {
+      break;
+    }
+  }
+  const double total_ms = elapsed();
+  if (deadline_ms >= 0.0 && total_ms >= deadline_ms) {
+    FastPlanResult fail;
+    fail.reason = "deadline";
+    fail.deadline_hit = true;
+    fail.total_ms = total_ms;
+    fail.candidate_digest = trials_log.str();
+    return fail;
+  }
+  const bool changed = preferred.ok &&
+      preferred.duration_s + total_ms * 0.001 <= baseline_cycle_s;
+  if (changed) {
+    baseline = std::move(preferred);
+  }
+  baseline.total_ms = total_ms;
+  const auto selected_yaw = changed ? preferred_yaw : base_yaw;
+  std::ostringstream info;
+  info << std::fixed << std::setprecision(3)
+       << " | rise_yaw=" << (changed ? "adaptive" : "baseline")
+       << " rise_trials=" << trials
+       << " rise_baseline_cycle_s=" << baseline_cycle_s
+       << " rise_selected_cycle_s=" << baseline.duration_s + total_ms * 0.001
+       << " rise_baseline_yaw_deg=" << base_yaw.peak * (180.0 / kPi)
+       << " rise_selected_yaw_deg=" << selected_yaw.peak * (180.0 / kPi)
+       << " rise_selected_fold_deg=" << selected_yaw.fold * (180.0 / kPi)
+       << trials_log.str();
+  baseline.candidate_digest += info.str();
+  baseline.report += info.str();
+  baseline.package.quality_report = baseline.report;
+  return baseline;
+}
+
 }  // namespace
+
+FastPlanResult FastTrajectoryOptimizer::plan_joint_samples(
+    const MotionTask& task, const RobotState& state,
+    const MotionConstraintPolicy& policy, const TrajectoryCostWeights& weights,
+    double deadline_ms) const {
+  if (deadline_ms == 0.0) {
+    FastPlanResult fail;
+    fail.reason = "deadline";
+    fail.deadline_hit = true;
+    return fail;
+  }
+  return V2Solver(kin_, guards_, collision_, task, state, policy, weights,
+                  deadline_ms, true)
+      .run();
+}
+
+FastPlanResult FastTrajectoryOptimizer::plan_monolithic(
+    const MotionTask& task, const RobotState& state,
+    const MotionConstraintPolicy& policy, const TrajectoryCostWeights& weights,
+    double deadline_ms) const {
+  return plan_monolithic_with_yaw_search(task, state, policy, weights, deadline_ms,
+                                         0.0);
+}
+
+FastPlanResult FastTrajectoryOptimizer::plan_monolithic_with_yaw_search(
+    const MotionTask& task, const RobotState& state,
+    const MotionConstraintPolicy& policy, const TrajectoryCostWeights& weights,
+    double deadline_ms, double yaw_search_rad) const {
+  if (deadline_ms == 0.0) {
+    FastPlanResult fail;
+    fail.reason = "deadline";
+    fail.deadline_hit = true;
+    return fail;
+  }
+  if (task.waist_z.active || !squat_shape_required(task, kin_)) {
+    if (guards_ != nullptr && state.fresh && state.q.allFinite() &&
+        task.stages.size() == 1 && !task.waist_locked && !task.waist_z.active &&
+        !task.j4_action_dir.active && task.seed_knots.empty() &&
+        task.stages.front().geometry == TaskGeometry::Lin &&
+        task.stages.front().has_orientation &&
+        !task.frame.empty()) {
+      const auto pose = kin_.fk(state.q, task.frame);
+      const Vec3 p = pose.col(3).head<3>();
+      const Vec4 quat = rot_to_quat_xyzw(pose.block<3, 3>(0, 0));
+      const auto& stage = task.stages.front();
+      const bool vertical = lin_is_short_vertical(p, stage);
+      const bool rise = vertical && stage.position.z() > p.z();
+      if ((!vertical || rise) && lin_holds_tool_orientation(p, quat, stage)) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const double trial_ms = deadline_ms < 0.0 ? 160.0
+                                                   : std::min(deadline_ms, 160.0);
+        auto elapsed_ms = [&]() {
+          return std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - t0).count();
+        };
+        const double direct_ms = rise ? trial_ms : std::min(trial_ms, 80.0);
+        auto local = V2Solver(kin_, guards_, collision_, task, state, policy,
+                              weights, direct_ms).plan_local_translation(rise);
+        if (local.ok) return local;
+        if (!rise) {
+          const double fallback_ms = deadline_ms < 0.0
+                                         ? trial_ms
+                                         : std::min(trial_ms, deadline_ms - elapsed_ms());
+          if (fallback_ms > 0.0) {
+            constexpr double kRetreatYawRange = 8.0 * kPi / 180.0;
+            local = V2Solver(kin_, guards_, collision_, task, state, policy, weights,
+                             fallback_ms, false, kRetreatYawRange).run();
+            if (local.ok) {
+              local.total_ms = elapsed_ms();
+              local.candidate_digest += " | direct_lin=retreat";
+              return local;
+            }
+          }
+        }
+        const double used_ms = elapsed_ms();
+        if (deadline_ms > 0.0) deadline_ms = std::max(0.0, deadline_ms - used_ms);
+        auto result = rise
+            ? plan_pose_preserving_rise(kin_, guards_, collision_, task, state,
+                                        policy, weights, deadline_ms)
+            : V2Solver(kin_, guards_, collision_, task, state, policy, weights,
+                       deadline_ms).run();
+        result.total_ms += used_ms;
+        result.candidate_digest += " | local_lin_fallback=" + local.reason;
+        return result;
+      }
+    }
+    return V2Solver(kin_, guards_, collision_, task, state, policy, weights,
+                    deadline_ms)
+        .run();
+  }
+  struct Attempt {
+    double prep_share;
+    double tip_share;
+    double pitch_delta;
+  };
+  const Attempt attempts[] = {
+      {kZSquatPrepShare, kZSquatTipShare, 0.0},
+      {kZSquatPrepShare, kZSquatTipShare, 3.0 * kPi / 180.0},
+      {kZSquatPrepShare, kZSquatTipShare, -3.0 * kPi / 180.0},
+      {0.20, 0.45, 0.0},
+  };
+  const auto t0 = std::chrono::steady_clock::now();
+  auto left_ms = [&]() {
+    if (deadline_ms < 0.0) {
+      return -1.0;
+    }
+    const double elapsed = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - t0)
+                               .count();
+    return std::max(0.0, deadline_ms - elapsed);
+  };
+  // The short aligned Waypoint dispatch is the only caller that supplies
+  // a local yaw search range here. Its single LIN has no intermediate stop.
+  const bool short_waypoint_descent = yaw_search_rad > 0.0;
+  std::array<WaistZPath, std::size(attempts)> tried_paths;
+  std::size_t tried_count = 0;
+  FastPlanResult last;
+  last.reason = "z_waist_path:height_unreachable";
+  for (const Attempt& attempt : attempts) {
+    const double left = left_ms();
+    if (deadline_ms >= 0.0 && left <= 0.0) {
+      last.ok = false;
+      last.reason = "deadline";
+      last.deadline_hit = true;
+      break;
+    }
+    WaistZPath path;
+    std::string why;
+    if (!build_shared_z_waist_path(kin_, task, policy, attempt.prep_share,
+                                   attempt.tip_share, attempt.pitch_delta,
+                                   &path, &why) ||
+        !path.active) {
+      last.ok = false;
+      last.reason = why.empty() ? "z_waist_path:height_unreachable" : why;
+      if (last.reason.find("unreachable") != std::string::npos) {
+        last = plan_extended_single_descent(
+            kin_, guards_, collision_, task, state, policy, weights, left_ms(),
+            std::move(last));
+        last.total_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        break;
+      }
+      continue;
+    }
+    if (short_waypoint_descent) {
+      // Different requested pitch offsets can select the same waist path.
+      // A repeat would feed identical fixed knots to a smaller solve budget.
+      const auto end = tried_paths.begin() + tried_count;
+      const bool duplicate = std::any_of(tried_paths.begin(), end,
+          [&](const WaistZPath& tried) {
+            return path.s_prep == tried.s_prep &&
+                   std::equal(std::begin(path.q_prep), std::end(path.q_prep),
+                              std::begin(tried.q_prep)) &&
+                   std::equal(std::begin(path.q_tip), std::end(path.q_tip),
+                              std::begin(tried.q_tip));
+          });
+      if (duplicate) {
+        continue;
+      }
+      tried_paths[tried_count++] = path;
+    }
+    MotionTask stamped = task;
+    stamped.waist_z = path;
+    stamped.torso_drop_frac = -1.0;
+    const double solve_budget = left_ms();
+    if (solve_budget == 0.0) {
+      last.reason = "deadline";
+      last.deadline_hit = true;
+      break;
+    }
+    ShortDescentFold fold = ShortDescentFold::None;
+    if (short_waypoint_descent) {
+      fold = attempt.tip_share > kZSquatTipShare ? ShortDescentFold::Deeper
+                                                : ShortDescentFold::Standard;
+    }
+    FastPlanResult got =
+        V2Solver(kin_, guards_, collision_, stamped, state, policy, weights,
+                 solve_budget, false, yaw_search_rad)
+            .run(fold);
+    if (got.ok) {
+      if (fold == ShortDescentFold::Deeper) {
+        got.candidate_digest += " | short_descent_deeper_z=1";
+      }
+      prefer_quiet_long_descent(kin_, guards_, collision_, task, state, policy,
+                               weights, left_ms(), got);
+      got.total_ms = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - t0).count();
+      return got;
+    }
+    last = std::move(got);
+    if (last.reason == "deadline" || last.deadline_hit) {
+      break;
+    }
+  }
+  return last;
+}
 
 FastPlanResult FastTrajectoryOptimizer::plan(
     const MotionTask& task, const RobotState& state,
     const MotionConstraintPolicy& policy, const TrajectoryCostWeights& weights,
     double deadline_ms) const {
-  return V2Solver(kin_, guards_, task, state, policy, weights, deadline_ms)
-      .run();
+  if (task.stages.size() == 1 &&
+      task.stages.front().geometry == TaskGeometry::Waypoint) {
+    const auto start = std::chrono::steady_clock::now();
+    MotionTask resolved = task;
+    auto& goal = resolved.stages.front();
+    goal.geometry = TaskGeometry::Lin;
+    FastPlanResult result;
+    if (guards_ != nullptr && state.fresh && state.q.allFinite() &&
+        !task.frame.empty() && !task.waist_locked && goal.has_orientation &&
+        goal.stop == StageStop::StopRequired && !goal.wait_for_external_ack &&
+        goal.position.allFinite() && goal.quat.allFinite() &&
+        goal.quat.norm() > 1e-6 && goal.position_tol_m > 0.0 &&
+        goal.orientation_tol_rad > 0.0 &&
+        !task.j4_action_dir.active && !task.waist_z.active &&
+        task.seed_knots.empty() &&
+        !joint_violates_hard_box(state.q, policy.q_min, policy.q_max) &&
+        !yaw_start_outside_task_box(state.q, policy)) {
+      resolved.q = state.q;
+      resolved.dq = state.dq;
+      resolved.dq_known = state.dq_known;
+      const auto pose = kin_.fk(resolved.q, task.frame);
+      const Vec3 tcp = pose.col(3).head<3>();
+      const Vec3 delta = goal.position - tcp;
+      // The legacy single-pose message is an endpoint request. Long oblique
+      // descents are approaches; short insertion, lift and retreat stay LIN.
+      if (delta.norm() <= kReachLimitM && delta.z() < -0.25 &&
+          delta.head<2>().norm() > -0.20 * delta.z()) {
+        goal.geometry = TaskGeometry::Ptp;
+        const double budget = deadline_ms < 0.0 ? 500.0 : 0.5 * deadline_ms;
+        result = plan_single_squat_approach(kin_, *guards_, resolved, policy,
+                                           weights, budget, collision_);
+      } else if (delta.z() < 0.0 && lin_is_short_vertical(tcp, goal) &&
+                 lin_holds_tool_orientation(
+                     tcp, rot_to_quat_xyzw(pose.block<3, 3>(0, 0)), goal)) {
+        // For a short aligned descent, let the sagittal waist and arm
+        // handle the height first. The regular LIN can still be tried.
+        constexpr double kShortDescentYaw = 10.0 * kPi / 180.0;
+        const double budget = deadline_ms < 0.0 ? 650.0 : 0.65 * deadline_ms;
+        result = plan_monolithic_with_yaw_search(
+            resolved, state, policy, weights, budget, kShortDescentYaw);
+        if (result.ok) result.candidate_digest += " | short_descent_small_yaw=1";
+      }
+    }
+    if (!result.ok) {
+      goal.geometry = TaskGeometry::Lin;
+      const double used = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - start).count();
+      const double remaining = deadline_ms < 0.0 ? -1.0
+                                                 : std::max(0.0, deadline_ms - used);
+      if (remaining == 0.0) {
+        // A zero-budget LIN cannot plan. Keep the measured failure diagnostics.
+        result.reason = "deadline";
+        result.deadline_hit = true;
+      } else {
+        result = plan(resolved, state, policy, weights, remaining);
+      }
+    }
+    result.task_digest = motion_task_digest(task);
+    if (result.ok) result.package.task_digest = result.task_digest;
+    result.total_ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - start).count();
+    return result;
+  }
+  // A single-point legacy LIN may repeat a TIP the arm already reached.
+  // Use a certified hold so the existing adoption and arrival checks still
+  // apply to the new task, without resolving the redundant joint posture.
+  if (guards_ != nullptr && state.fresh && state.q.allFinite() &&
+      (!state.dq_known || state.dq.isZero(1e-6)) &&
+      task.frame == (task.left ? kEeFrameLeft : kEeFrameRight) &&
+      task.stages.size() == 1 && !task.waist_z.active &&
+      !task.j4_action_dir.active && task.seed_knots.empty() &&
+      task.torso_drop_frac < 0.0) {
+    const TaskStage& stage = task.stages.front();
+    if (stage.geometry == TaskGeometry::Lin &&
+        stage.stop == StageStop::StopRequired && !stage.wait_for_external_ack) {
+      const auto pose = kin_.fk(state.q, task.frame);
+      const double position_error =
+          (pose.col(3).head<3>() - stage.position).norm();
+      const double orientation_error = stage.has_orientation ? ori_error_xyzw(
+          stage.quat, rot_to_quat_xyzw(pose.block<3, 3>(0, 0))).norm() : 0.0;
+      if (position_error <= stage.position_tol_m &&
+          orientation_error <= stage.orientation_tol_rad) {
+        MotionTask hold = task;
+        hold.q = state.q;
+        hold.dq = state.dq;
+        hold.dq_known = state.dq_known;
+        StageBoundary end;
+        end.sample_index = 1;
+        end.stage_id = stage.stage_id;
+        end.stop_required = true;
+        end.position_tol_m = stage.position_tol_m;
+        end.orientation_tol_rad = stage.orientation_tol_rad;
+        end.has_orientation = stage.has_orientation;
+        auto result = time_and_certify_joint_path(
+            kin_, *guards_, hold, policy, weights, {hold.q, hold.q}, {end},
+            collision_, deadline_ms);
+        std::ostringstream diag;
+        diag << "at_goal_hold=" << (result.ok ? "accepted" : "rejected")
+             << " position_error_mm=" << position_error * 1000.0
+             << " orientation_error_deg=" << orientation_error * 180.0 / kPi;
+        result.candidate_digest = diag.str();
+        return result;
+      }
+    }
+  }
+  if (is_two_stage_prep_lin(task) && guards_ != nullptr) {
+    return plan_two_stage_prep_lin(kin_, *guards_, task, state, policy, weights,
+                                   deadline_ms, collision_);
+  }
+  return plan_monolithic(task, state, policy, weights, deadline_ms);
 }
 
 }  // namespace kmpc

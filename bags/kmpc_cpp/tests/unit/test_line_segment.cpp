@@ -20,6 +20,34 @@ TEST(LineSegment, LegacyUpdatesNeedClearForNewGeneration) {
   EXPECT_EQ(first,rx.target(true)->generation);
   rx.clear_left();rx.on_target_left(t);EXPECT_GT(rx.target(true)->generation,first);
 }
+
+TEST(LineSegment, PoseArrayStopsAtItsLastStage) {
+  for (bool left : {false, true}) {
+    TaskReceiver receiver;
+    CartesianTarget target;
+    target.generation = 1;
+    ASSERT_TRUE(receiver.on_segment(left, target));
+    auto single = receiver.motion_task();
+    ASSERT_TRUE(single);
+    ASSERT_EQ(single->stages.size(), 1u);
+    EXPECT_EQ(single->stages.front().geometry, TaskGeometry::Waypoint);
+    EXPECT_EQ(single->stages.front().stop, StageStop::StopRequired);
+    EXPECT_FALSE(single->stages.front().wait_for_external_ack);
+
+    ++target.generation;
+    target.cascade = LineTarget{};
+    ASSERT_TRUE(receiver.on_segment(left, target));
+    auto cascade = receiver.motion_task();
+    ASSERT_TRUE(cascade);
+    ASSERT_EQ(cascade->stages.size(), 2u);
+    EXPECT_EQ(cascade->stages.front().geometry, TaskGeometry::Ptp);
+    EXPECT_EQ(cascade->stages.front().stop, StageStop::Continuous);
+    EXPECT_EQ(cascade->stages.back().geometry, TaskGeometry::Lin);
+    EXPECT_EQ(cascade->stages.back().stop, StageStop::StopRequired);
+    EXPECT_FALSE(cascade->stages.back().wait_for_external_ack);
+  }
+}
+
 TEST(LineSegment, InvalidCoordinatesNeverReplaceTarget) {
   TaskReceiver rx;CartesianTarget t;t.generation=1;t.frame_id="camera";
   EXPECT_FALSE(rx.on_segment(true,t));EXPECT_FALSE(rx.target(true));

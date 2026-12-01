@@ -47,7 +47,8 @@ struct StageSettleTol {
   double ori_abs_max_rad = 0.05; // fallback ori vs stage FK if no boundary tol
   double dq_abs_max = 0.05;      // rad/s infinity-norm "near stop"
   double meas_max_age_s = 0.06;  // stale feedback cannot claim settled
-  int stable_ticks = 3;          // consecutive 50 Hz ticks
+  int stable_ticks = 3;          // distinct consecutive settled feedback frames
+  double terminal_wait_max_s = 5.0;  // terminal STOP must settle before reporting arrival
 };
 
 struct FollowerTick {
@@ -153,11 +154,10 @@ class TrajectoryFollower {
   const StageBoundary* stage_at_progress(double s);
   const StageBoundary* next_unreleased_barrier() const;
   void fill_barrier_fields(FollowerTick* tick) const;
-  void note_feedback(const Vec18& q_meas, double meas_stamp_s, double dt);
+  bool note_feedback(const Vec18& q_meas, double meas_stamp_s, double dt);
   bool evaluate_stage_settle(const Vec18& q_stage, const Vec18& q_meas,
                              double now_s, const StageBoundary* boundary,
-                             const char** fail_tag,
-                             bool* advance_stable) const;
+                             const char** fail_tag) const;
 
   const Kinematics& kin_;
   const WholeBodyGuards* guards_;
@@ -187,6 +187,7 @@ class TrajectoryFollower {
   Vec18 freeze_q_ = Vec18::Zero();
   StageSettleTol settle_{};
   int settle_stable_ticks_ = 0;
+  double terminal_settle_elapsed_s_ = 0.0;
   Vec18 q_meas_prev_ = Vec18::Zero();
   double q_meas_prev_stamp_s_ = std::numeric_limits<double>::quiet_NaN();
   bool have_meas_prev_ = false;

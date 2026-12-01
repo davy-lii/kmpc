@@ -70,7 +70,7 @@ cmake --build build -j --target kmpc_node
 | 目录 | 用途 |
 |------|------|
 | `sim/` | C9：`robot_tf_sim` 假植物体 + 控制器。`ros2 launch kmpc_cpp kmpc_cpp_sim.launch.py` |
-| `real/` | C10：无假植物体。`kmpc_cpp_viz` 只看 `/joint_states`；`kmpc_cpp_real` 带控制（默认 `dq_scale=0.1`） |
+| `real/` | C10：无假植物体。`kmpc_cpp_viz` 仍看驱动的 `/joint_states`；控制器订 `/joint_states_collection` |
 
 ```bash
 # 仿真（GUI 仍 Python）
@@ -97,6 +97,6 @@ ros2 launch kmpc_cpp kmpc_cpp_viz.launch.py
 | C7 金标回归 | `tracker_gold` / `planner_gold` / 1000-tick replay；L1+L2 时序门 |
 | C8 ROS2 | `ros2/kmpc_node.cpp` |
 | C9 仿真闭环 | `sim/` 假植物体；无头 `sim/tools/run_closed_loop.sh` |
-| C10 真机 | `real/`：`/joint_states` → 本机 RViz；`dq_scale` 默认 0.1 |
+| C10 真机 | `real/`：控制器订 `/joint_states_collection`；RViz 仍用驱动 `/joint_states`；`dq_scale` 默认 0.1 |
 
 分层金标 json 放 `tests/gold/`，Replay 放 `tests/replay/`，Python dump 脚本放 `tools/dump_gold/`。容差一律走 `NumericalPolicy`。

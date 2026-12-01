@@ -5,6 +5,9 @@
 #include <sstream>
 #include <vector>
 
+#include "kmpc/collision_query.hpp"
+#include "kmpc/j4_action_direction.hpp"
+#include "kmpc/self_collision.hpp"
 #include "kmpc/constraint_policy.hpp"
 #include "kmpc/tracker_math.hpp"
 
@@ -12,6 +15,14 @@ namespace kmpc {
 namespace {
 
 constexpr double kLegacyHardTubeM = 0.20;
+// Grasp path contract measured from the action start, independent of the
+// absolute shoulder angle and the hardware joint box.
+constexpr double kLeftGraspJ1ExcursionRad = kPi / 2.0;
+
+bool left_grasp_j1_exceeds_excursion(const Vec18& start, const Vec18& q) {
+  const int j1 = kSliceLeft.begin;
+  return std::abs(q[j1] - start[j1]) > kLeftGraspJ1ExcursionRad;
+}
 
 void note(const char** fault, const char* why) {
   if (*fault == nullptr) {
@@ -30,81 +41,6 @@ double segment_distance(const Vec3& p, const Vec3& a, const Vec3& b) {
   }
   const double t = std::clamp((p - a).dot(ab) / ab2, 0.0, 1.0);
   return (p - (a + t * ab)).norm();
-}
-
-constexpr double kJ4StageMonoTolRad = 5e-4;
-
-bool j4_stage_monotone_ok(
-    const JointCurve& samples, std::size_t nstage,
-    const std::vector<StageBoundary>* boundaries, std::string* detail) {
-  if (nstage == 0 || samples.size() < 2) {
-    return true;
-  }
-  auto range_for_stage = [&](std::size_t s,
-                             std::size_t* i0,
-                             std::size_t* i1) -> bool {
-    if (boundaries != nullptr && s < boundaries->size()) {
-      *i1 = std::min((*boundaries)[s].sample_index, samples.size() - 1);
-      *i0 = (s == 0) ? 0
-                     : std::min((*boundaries)[s - 1].sample_index + 1,
-                                samples.size() - 1);
-      return *i0 <= *i1;
-    }
-    return false;
-  };
-  for (std::size_t s = 0; s < nstage; ++s) {
-    std::size_t i0 = 0;
-    std::size_t i1 = samples.size() - 1;
-    if (boundaries != nullptr && !boundaries->empty()) {
-      if (!range_for_stage(s, &i0, &i1)) {
-        continue;
-      }
-    }
-    const double q_start = samples[i0][kIdxYaw];
-    const double q_end = samples[i1][kIdxYaw];
-    const double net = q_end - q_start;
-    int sign = 0;
-    if (std::abs(net) > kJ4StageMonoTolRad) {
-      sign = net > 0.0 ? 1 : -1;
-    }
-    double q_run = q_start;
-    for (std::size_t i = i0; i <= i1; ++i) {
-      const double qy = samples[i][kIdxYaw];
-      if (sign == 0) {
-        if (std::abs(qy - q_start) > kJ4StageMonoTolRad) {
-          if (detail != nullptr) {
-            std::ostringstream os;
-            os << "stage=" << s << " sample=" << i << " flat_violation";
-            *detail = os.str();
-          }
-          return false;
-        }
-      } else if (sign > 0) {
-        if (qy + kJ4StageMonoTolRad < q_run) {
-          if (detail != nullptr) {
-            std::ostringstream os;
-            os << "stage=" << s << " sample=" << i
-               << " reverse_amt_rad=" << (q_run - qy);
-            *detail = os.str();
-          }
-          return false;
-        }
-        q_run = std::max(q_run, qy);
-      } else {
-        if (qy - kJ4StageMonoTolRad > q_run) {
-          if (detail != nullptr) {
-            std::ostringstream os;
-            os << "stage=" << s << " sample=" << i
-               << " reverse_amt_rad=" << (qy - q_run);
-            *detail = os.str();
-          }
-          return false;
-        }
-        q_run = std::min(q_run, qy);
-      }
-    }
-  }
-  return true;
 }
 
 void note_tcp_cross_track_diag(TrajectoryCertificate* out, std::size_t stage,
@@ -169,11 +105,49 @@ std::size_t stage_for_curve_progress(
   return stage_for_sample_point(sample_i, nstage, boundaries);
 }
 
+bool lin_is_short_vertical(const Vec3& start, const TaskStage& stage) {
+  const Vec3 delta = stage.position - start;
+  // A measured start can give an upward lift a slight lean. Keep its tool
+  // orientation contract when the horizontal component is <= 5% of the rise.
+  // This only selects the orientation mode. The line and its tolerance are
+  // still measured against the actual start and target.
+  const double horizontal_m =
+      std::max(stage.position_tol_m, 0.05 * std::max(0.0, delta.z()));
+  return stage.geometry == TaskGeometry::Lin &&
+         std::abs(delta.z()) >= 0.02 && std::abs(delta.z()) <= 0.25 &&
+         delta.head<2>().norm() <= horizontal_m;
+}
+
+bool lin_holds_tool_orientation(const Vec3& start, const Vec4& start_quat,
+                                const TaskStage& stage) {
+  const Vec3 delta = stage.position - start;
+  const double axial_distance = std::abs(delta.x());
+  const bool straight_axial = axial_distance >= 0.02 && axial_distance <= 0.30 &&
+      delta.tail<2>().norm() <= std::max(stage.position_tol_m, 0.05 * axial_distance);
+  return stage.geometry == TaskGeometry::Lin && stage.has_orientation &&
+         (lin_is_short_vertical(start, stage) || straight_axial) &&
+         ori_error_xyzw(stage.quat, start_quat).norm() <=
+             std::min(stage.orientation_tol_rad, TaskStage{}.orientation_tol_rad);
+}
+
+bool is_vertical_prep_lin_grasp(const MotionTask& task) {
+  if (task.stages.size() != 2) {
+    return false;
+  }
+  const TaskStage& prep = task.stages.front();
+  const TaskStage& tip = task.stages.back();
+  return prep.geometry == TaskGeometry::Ptp && prep.has_orientation &&
+         tip.position.z() < prep.position.z() &&
+         lin_is_short_vertical(prep.position, tip) &&
+         lin_holds_tool_orientation(prep.position, prep.quat, tip);
+}
+
 TrajectoryCertificate validate_path(
     const MotionTask& task, const JointCurve& samples,
     const MotionConstraintPolicy& policy, const Kinematics& kin,
     const WholeBodyGuards* guards,
-    const std::vector<StageBoundary>* stage_boundaries) {
+    const std::vector<StageBoundary>* stage_boundaries,
+    const CollisionSpec* collision) {
   TrajectoryCertificate out;
   out.coverage = PathCoverage::DiscreteSamples;
   out.continuous_certified = false;
@@ -243,9 +217,13 @@ TrajectoryCertificate validate_path(
     note(&fault, "com_not_checked");
   }
   out.task_path_ok = true;
+  const bool limit_left_j1 = task.left && is_vertical_prep_lin_grasp(task);
   std::vector<Vec3, Eigen::aligned_allocator<Vec3>> tcps;
   tcps.reserve(samples.size());
   for (const Vec18& q : samples) {
+    if (limit_left_j1 && left_grasp_j1_exceeds_excursion(samples.front(), q)) {
+      note(&fault, "left_grasp_j1_excursion");
+    }
     const double joint_margin =
         joint_hard_margin_rad(q, policy.q_min, policy.q_max);
     out.min_joint_margin_rad = std::min(out.min_joint_margin_rad, joint_margin);
@@ -373,14 +351,43 @@ TrajectoryCertificate validate_path(
     }
   }
 
-  // J4 may reverse within a stage (human-like torso yaw). Foldback gates
-  // remain on arm/wrist via quality cost and other cert rows.
-  out.j4_stage_mono_ok = true;
-  (void)j4_stage_monotone_ok;
+  const bool j4_gate = task.j4_action_dir.active ||
+                       j4_continuous_prep_lin_block(nstage, stage_boundaries);
+  if (j4_gate) {
+    out.j4_action = check_j4_action_direction(
+        samples, task.left, nstage, stage_boundaries,
+        task.j4_action_dir.active ? &task.j4_action_dir : nullptr);
+    out.j4_stage_mono_ok = out.j4_action.ok;
+    if (!out.j4_stage_mono_ok) {
+      out.task_path_ok = false;
+      note(&fault, "j4_action_direction");
+      const std::string jd = j4_action_direction_fault_detail(out.j4_action);
+      if (!jd.empty()) {
+        out.fault_detail = jd;
+      }
+    }
+  } else {
+    out.j4_stage_mono_ok = true;
+  }
+
+  if (collision != nullptr && collision->enable) {
+    out.self_collision_checked = true;
+    std::string col_fault;
+    std::string closest;
+    if (!curve_samples_clear(samples, kin, *collision, &out.self_collision_min_gap_m,
+                             &closest, &col_fault)) {
+      out.self_collision_ok = false;
+      note(&fault, "self_collision_plan");
+      out.fault_detail = col_fault;
+    } else {
+      out.self_collision_ok = true;
+    }
+  }
 
   out.passed = fault == nullptr && out.hard_box_ok && out.work_box_ok &&
                out.yaw_task_ok && out.j4_stage_mono_ok && out.pitch_ok &&
-               out.com_checked && out.com_ok && out.task_path_ok;
+               out.com_checked && out.com_ok && out.task_path_ok &&
+               (!out.self_collision_checked || out.self_collision_ok);
   out.first_fault = fault == nullptr ? "ok" : fault;
   return out;
 }
@@ -401,10 +408,11 @@ TrajectoryCertificate validate_discrete_trajectory(
 TrajectoryCertificate validate_actual_q_of_t(
     const TrajectoryPackage& package, const MotionTask& task,
     const MotionConstraintPolicy& policy, const Kinematics& kin,
-    const WholeBodyGuards* guards) {
+    const WholeBodyGuards* guards, const CollisionSpec* collision,
+    const std::chrono::steady_clock::time_point* deadline) {
   TrajectoryCertificate out =
       validate_path(task, package.samples, policy, kin, guards,
-                    &package.stage_boundaries);
+                    &package.stage_boundaries, collision);
   const char* fault = nullptr;
   if (out.first_fault != nullptr && out.first_fault[0] != '\0' &&
       std::string(out.first_fault) != "ok") {
@@ -445,13 +453,41 @@ TrajectoryCertificate validate_actual_q_of_t(
   // Offline sampling + online supervisor guard ≠ continuous certification.
   bool exec_ok = true;
   constexpr double kSendDt = 0.004;
+  std::vector<Vec18, Eigen::aligned_allocator<Vec18>> qs;
+  std::vector<double> ts;
   if (law_ok && package.samples.size() >= 2 && law.duration_s > 0.0) {
     const std::string_view frame = task.left ? kEeFrameLeft : kEeFrameRight;
     const std::size_t nstage = task.stages.size();
+    const bool limit_left_j1 = task.left && is_vertical_prep_lin_grasp(task);
     std::vector<Vec3, Eigen::aligned_allocator<Vec3>> poly;
     poly.reserve(nstage + 1);
-    poly.push_back(kin.fk_pos(package.samples.front(), frame));
-    for (const TaskStage& stage : task.stages) {
+    const auto start_pose = kin.fk(package.samples.front(), frame);
+    const double start_abs = pitch_abs(package.samples.front());
+    const double task_tcp_dz_m = task_stages_tcp_dz_m(start_pose(2, 3), task.stages);
+    const double plan_cap = pitch_planning_cap_rad(
+        policy.torso_pitch_max_rad, start_abs, task_tcp_dz_m);
+    const double pitch_bound = pitch_abs_bound(plan_cap, start_abs, /*for_gate=*/true);
+    poly.push_back(start_pose.col(3).head<3>());
+    std::vector<bool> hold_orientation;
+    hold_orientation.reserve(nstage);
+    for (std::size_t i = 0; i < nstage; ++i) {
+      const TaskStage& stage = task.stages[i];
+      bool hold = false;
+      if (stage.geometry == TaskGeometry::Lin && stage.has_orientation) {
+        const std::size_t start_index =
+            i == 0 || i > package.stage_boundaries.size()
+                ? 0
+                : package.stage_boundaries[i - 1].sample_index;
+        if (start_index < package.samples.size()) {
+          const auto pose = start_index == 0
+                                ? start_pose
+                                : kin.fk(package.samples[start_index], frame);
+          hold = lin_holds_tool_orientation(
+              pose.col(3).head<3>(), rot_to_quat_xyzw(pose.block<3, 3>(0, 0)),
+              stage);
+        }
+      }
+      hold_orientation.push_back(hold);
       poly.push_back(stage.position);
     }
 
@@ -460,8 +496,6 @@ TrajectoryCertificate validate_actual_q_of_t(
     // sample_trajectory_at — that probe is too noisy for hard accel/jerk gates.
     const int n_check =
         std::max(1, static_cast<int>(std::ceil(law.duration_s / kSendDt)));
-    std::vector<Vec18, Eigen::aligned_allocator<Vec18>> qs;
-    std::vector<double> ts;
     qs.reserve(static_cast<std::size_t>(n_check) + 2);
     ts.reserve(static_cast<std::size_t>(n_check) + 2);
     auto push_sample = [&](double t, double send_t) -> bool {
@@ -474,6 +508,11 @@ TrajectoryCertificate validate_actual_q_of_t(
       if (!sample_trajectory_at(package, t, &samp, /*need_derivatives=*/false) ||
           !samp.ok) {
         note(&fault, "exec_sample_fail");
+        return false;
+      }
+      if (limit_left_j1 &&
+          left_grasp_j1_exceeds_excursion(package.samples.front(), samp.q)) {
+        note(&fault, "left_grasp_j1_excursion");
         return false;
       }
       if (joint_violates_hard_box(samp.q, policy.q_min, policy.q_max)) {
@@ -490,13 +529,6 @@ TrajectoryCertificate validate_actual_q_of_t(
         return false;
       }
       if (policy.torso_pitch_max_rad > 0.0) {
-        const double start_abs = pitch_abs(package.samples.front());
-        const double task_tcp_dz_m = task_stages_tcp_dz_m(
-            kin.fk_pos(package.samples.front(), frame).z(), task.stages);
-        const double plan_cap = pitch_planning_cap_rad(
-            policy.torso_pitch_max_rad, start_abs, task_tcp_dz_m);
-        const double bound =
-            pitch_abs_bound(plan_cap, start_abs, /*for_gate=*/true);
         const double pitch = samp.q[0] + samp.q[1] + samp.q[2];
         if (!pitch_abs_ok(std::abs(pitch), plan_cap, start_abs,
                           /*for_gate=*/true)) {
@@ -506,7 +538,7 @@ TrajectoryCertificate validate_actual_q_of_t(
             os.setf(std::ios::fixed);
             os.precision(4);
             os << "t_s=" << samp.t_s << " s=" << samp.s << " pitch_rad="
-               << pitch << " bound_rad=" << bound
+               << pitch << " bound_rad=" << pitch_bound
                << " plan_cap=" << plan_cap << " tcp_dz_m=" << task_tcp_dz_m
                << " start_abs=" << start_abs;
             out.fault_detail = os.str();
@@ -515,7 +547,8 @@ TrajectoryCertificate validate_actual_q_of_t(
         }
       }
       // Reuse this FK for CoM + TCP so the Hermite tick is evaluated once.
-      const Vec3 tcp = kin.fk_pos(samp.q, frame);
+      const auto tcp_pose = kin.fk(samp.q, frame);
+      const Vec3 tcp = tcp_pose.col(3).head<3>();
       if (guards != nullptr && !guards->com_xy_inside(kin.com(samp.q))) {
         note(&fault, "exec_com");
         return false;
@@ -528,9 +561,23 @@ TrajectoryCertificate validate_actual_q_of_t(
             segment_distance(tcp, poly[seg], poly[seg + 1]);
         const TaskStage& stage = task.stages[seg];
         if (stage.geometry == TaskGeometry::Lin) {
+          if (hold_orientation[seg] &&
+              !(ori_error_xyzw(stage.quat,
+                                rot_to_quat_xyzw(tcp_pose.block<3, 3>(0, 0)))
+                    .norm() <= stage.orientation_tol_rad)) {
+            // Keep the send grid intact so direction and velocity checks
+            // still see the whole trajectory.
+            note(&fault, "exec_lin_orientation");
+          }
           out.worst_tcp_cross_track_m =
               std::max(out.worst_tcp_cross_track_m, cross);
           if (cross > stage.position_tol_m) {
+            // Aligned translation uses the task tube during execution. Other
+            // LIN tasks retain their existing soft runway between endpoints.
+            if (hold_orientation[seg]) {
+              note(&fault, "exec_tcp_cross_track");
+              out.task_path_ok = false;
+            }
             note_tcp_cross_track_diag(&out, seg, cross, samp.t_s, samp.s,
                                       "hermite_exec");
             // Keep scanning for worst deviation; velocity gates still run.
@@ -544,6 +591,11 @@ TrajectoryCertificate validate_actual_q_of_t(
     // Shared with the time parameterizer: internal STOP/ACK hold and
     // restart have the same derivative contract as package start/end.
     for (const auto& probe : trajectory_send_probe_grid(package, kSendDt)) {
+      if (deadline != nullptr && std::chrono::steady_clock::now() > *deadline) {
+        note(&fault, "deadline");
+        exec_ok = false;
+        break;
+      }
       if (!push_sample(probe.curve_s, probe.send_s)) {
         exec_ok = false;
         break;
@@ -589,6 +641,28 @@ TrajectoryCertificate validate_actual_q_of_t(
         }
         if (!exec_ok) {
           break;
+        }
+      }
+    }
+    if (exec_ok && qs.size() >= 2) {
+      const bool j4_gate =
+          task.j4_action_dir.active ||
+          j4_continuous_prep_lin_block(nstage, &package.stage_boundaries);
+      if (j4_gate) {
+        const std::vector<StageBoundary> send_bounds =
+            stage_boundaries_on_send_grid(package, kSendDt);
+        const auto j4_exec = check_j4_action_direction(
+            qs, task.left, nstage, &send_bounds,
+            task.j4_action_dir.active ? &task.j4_action_dir : nullptr);
+        out.j4_action = j4_exec;
+        out.j4_stage_mono_ok = j4_exec.ok;
+        if (!j4_exec.ok) {
+          exec_ok = false;
+          note(&fault, "exec_j4_action_direction");
+          const std::string jd = j4_action_direction_fault_detail(j4_exec);
+          if (!jd.empty()) {
+            out.fault_detail = jd;
+          }
         }
       }
     }
@@ -639,11 +713,50 @@ TrajectoryCertificate validate_actual_q_of_t(
     }
   }
 
+  if (collision != nullptr && collision->enable && exec_ok && law_ok && !qs.empty()) {
+    out.self_collision_checked = true;
+    SelfCollision guard(kin, *collision);
+    for (std::size_t i = 0; i < qs.size(); ++i) {
+      if (deadline != nullptr && std::chrono::steady_clock::now() > *deadline) {
+        out.self_collision_ok = false;
+        note(&fault, "deadline");
+        out.fault_detail = "self_collision_deadline";
+        break;
+      }
+      // The certificate uses position clearance. Closing speed is evaluated
+      // by the sending gate and is not needed here.
+      const CollisionReport rep = guard.measure(qs[i], kSendDt);
+      if (rep.inside_stop || rep.wrist_limit) {
+        out.self_collision_ok = false;
+        note(&fault, rep.wrist_limit && !rep.inside_stop
+                         ? "wrist_fold_limit"
+                         : "self_collision_exec_interval");
+        std::ostringstream os;
+        if (rep.wrist_limit && !rep.inside_stop) {
+          os << "wrist_fold_limit:t_s=" << ts[i]
+             << ":name=" << rep.wrist_name << ":slack_rad=" << rep.wrist_slack;
+        } else {
+          os << "self_collision_exec:t_s=" << ts[i]
+             << ":pair=" << rep.closest << ":gap_m=" << rep.min_gap;
+        }
+        out.fault_detail = os.str();
+        break;
+      }
+      out.self_collision_min_gap_m = std::min(out.self_collision_min_gap_m, rep.min_gap);
+    }
+  }
+
+  if (deadline != nullptr && std::chrono::steady_clock::now() > *deadline) {
+    note(&fault, "deadline");
+    exec_ok = false;
+  }
+
   // fault may be set by Hermite TCP after a green densify path — always
   // recompute passed from the live fault pointer.
   out.passed = fault == nullptr && law_ok && exec_ok && out.hard_box_ok &&
-               out.work_box_ok && out.pitch_ok && out.com_checked &&
-               out.com_ok && out.task_path_ok;
+               out.work_box_ok && out.j4_stage_mono_ok && out.pitch_ok &&
+               out.com_checked && out.com_ok && out.task_path_ok &&
+               (!out.self_collision_checked || out.self_collision_ok);
   out.first_fault = fault == nullptr ? "ok" : fault;
   return out;
 }

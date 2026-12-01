@@ -1,6 +1,7 @@
 #include "kmpc/trajectory_package.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -165,17 +166,21 @@ double time_at_sample_index(const TrajectoryPackage& package,
   if (law.t_s.empty()) {
     return 0.0;
   }
-  if (law.t_s.size() == package.samples.size() &&
-      sample_index < law.t_s.size()) {
-    return law.t_s[sample_index];
-  }
   if (package.samples.size() < 2 || law.s.size() != law.t_s.size()) {
     return std::min(law.duration_s, law.t_s.back());
   }
-  const double s_tgt = std::clamp(
-      static_cast<double>(sample_index) /
-          static_cast<double>(package.samples.size() - 1),
-      0.0, 1.0);
+  if (sample_index == 0) {
+    return law.t_s.front();
+  }
+  if (sample_index >= package.samples.size() - 1) {
+    return law.t_s.back();
+  }
+  const double s_tgt = static_cast<double>(sample_index) /
+                       static_cast<double>(package.samples.size() - 1);
+  if (law.t_s.size() == package.samples.size() &&
+      std::abs(law.s[sample_index] - s_tgt) < 1e-12) {
+    return law.t_s[sample_index];
+  }
   for (std::size_t i = 1; i < law.s.size(); ++i) {
     if (law.s[i] + 1e-12 >= s_tgt) {
       const double s0 = law.s[i - 1];
@@ -186,7 +191,7 @@ double time_at_sample_index(const TrajectoryPackage& package,
         return t1;
       }
       if (law.ds_dt.size() == law.s.size()) {
-        // Sparse time tables need the inverse of the executed cubic s(t),
+        // Sparse time tables need the inverse of the executed s(t),
         // not a linear inverse that would stop at the wrong joint sample.
         double lo = t0, hi = t1;
         for (int k = 0; k < 48; ++k) {
@@ -237,6 +242,35 @@ std::vector<TrajectorySendProbe> trajectory_send_probe_grid(
     start = end;
   }
   return out;
+}
+
+std::vector<StageBoundary> stage_boundaries_on_send_grid(
+    const TrajectoryPackage& package, double send_dt) {
+  std::vector<StageBoundary> mapped = package.stage_boundaries;
+  if (mapped.empty() || !package.time_law.ok || !(send_dt > 0.0)) {
+    return mapped;
+  }
+  const auto grid = trajectory_send_probe_grid(package, send_dt);
+  if (grid.empty()) {
+    return mapped;
+  }
+  auto nearest_send_index = [&](std::size_t sample_index) -> std::size_t {
+    const double t = time_at_sample_index(package, sample_index);
+    std::size_t best = 0;
+    double best_dt = 1e9;
+    for (std::size_t i = 0; i < grid.size(); ++i) {
+      const double dt = std::abs(grid[i].curve_s - t);
+      if (dt < best_dt) {
+        best_dt = dt;
+        best = i;
+      }
+    }
+    return best;
+  };
+  for (StageBoundary& b : mapped) {
+    b.sample_index = nearest_send_index(b.sample_index);
+  }
+  return mapped;
 }
 
 AdmitDecision admit_package_start(
@@ -642,7 +676,7 @@ std::string format_plan_adopt_diag(
      << " plan_meas_src="
      << stamp_or_unknown(start.has_meas_source, start.meas_source_s)
      << " plan_meas_src_clock="
-     << (start.has_meas_source ? "joint_states.header" : "unknown")
+     << (start.has_meas_source ? "joint_states_collection.header" : "unknown")
      << " plan_meas_recv="
      << stamp_or_unknown(start.has_meas_recv, start.meas_recv_s)
      << " plan_meas_recv_clock=ros_time"
@@ -651,7 +685,7 @@ std::string format_plan_adopt_diag(
      << " adopt_meas_src="
      << stamp_or_unknown(has_adopt_meas_source, adopt_meas_source_s)
      << " adopt_meas_src_clock="
-     << (has_adopt_meas_source ? "joint_states.header" : "unknown")
+     << (has_adopt_meas_source ? "joint_states_collection.header" : "unknown")
      << " adopt_meas_recv="
      << stamp_or_unknown(has_adopt_meas_recv, adopt_meas_recv_s)
      << " adopt_meas_recv_clock=ros_time";
@@ -754,6 +788,24 @@ bool sample_trajectory_at(const TrajectoryPackage& package, double t_s,
     const double h = t1 - t0;
     const double a = std::clamp((tt - t0) / h, 0.0, 1.0);
     if (law.ds_dt.size() <= i1) return s0 + a * (s1 - s0);
+    if (law.d2s_dt2.size() == law.s.size()) {
+      // Bernstein form of the quintic with shared knot velocity and
+      // acceleration. Generated tables have ordered controls, so progress
+      // stays monotone without clamping derivatives at the joins.
+      const double v0 = h * law.ds_dt[i];
+      const double v1 = h * law.ds_dt[i1];
+      const double a0 = h * h * law.d2s_dt2[i];
+      const double a1 = h * h * law.d2s_dt2[i1];
+      std::array<double, 6> control{
+          s0, s0 + v0 / 5., s0 + 2. * v0 / 5. + a0 / 20.,
+          s1 - 2. * v1 / 5. + a1 / 20., s1 - v1 / 5., s1};
+      for (std::size_t order = control.size() - 1; order > 0; --order) {
+        for (std::size_t k = 0; k < order; ++k) {
+          control[k] += a * (control[k + 1] - control[k]);
+        }
+      }
+      return control.front();
+    }
     // Honour planned endpoint/STOP/ACK rates. Linear interpolation ignored
     // ds_dt=0 and turned every stop into an abrupt velocity discontinuity.
     const double secant = (s1 - s0) / h;

@@ -206,4 +206,26 @@ class V2SubmitGate {
   std::string last_reject_;
 };
 
+// Status / Bool arrived that upstream correlates with the segment generation.
+// V2 must not fall back to CartesianTracker (goal_generation stays 0, last_arrived
+// stays false), or the return segment is never dispatched.
+struct ArrivalStatus {
+  uint64_t goal_generation = 0;
+  bool arrived = false;
+};
+
+inline ArrivalStatus arrival_status(bool use_v2, uint64_t v2_generation,
+                                    bool v2_arrived, uint64_t line_generation,
+                                    bool line_arrived) {
+  ArrivalStatus out;
+  if (use_v2) {
+    out.goal_generation = v2_generation;
+    out.arrived = v2_arrived;
+    return out;
+  }
+  out.goal_generation = line_generation;
+  out.arrived = line_arrived;
+  return out;
+}
+
 }  // namespace kmpc

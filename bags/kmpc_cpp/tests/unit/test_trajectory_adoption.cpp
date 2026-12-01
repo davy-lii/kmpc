@@ -7,10 +7,16 @@
 
 #include "kmpc/config.hpp"
 #include "kmpc/test_fixture.hpp"
+#include "kmpc/fast_trajectory_optimizer.hpp"
 #include "kmpc/kinematics.hpp"
+#include "kmpc/offline_prep_entry.hpp"
 #include "kmpc/planner_worker.hpp"
 #include "kmpc/trajectory_follower.hpp"
+#include "kmpc/trajectory_cost.hpp"
 #include "kmpc/trajectory_package.hpp"
+#include "kmpc/tracker_math.hpp"
+#include "kmpc/v2_submit_gate.hpp"
+#include "kmpc/v2_worker_identity.hpp"
 #include "kmpc/whole_body_guards.hpp"
 
 namespace {
@@ -66,6 +72,71 @@ TEST(TrajectoryAdoption, CannotRewriteSamplesFront) {
                                 1e-3, 0.5);
   EXPECT_FALSE(rewritten.ok);
   EXPECT_STREQ(rewritten.reason, "curve_start_rewritten");
+}
+
+TEST(TrajectoryAdoption, TerminalStopNeedsDistinctSettledFeedbackFrames) {
+  const auto config = kmpc::Config::load(
+      cfg("joint_limits.yaml"), cfg("kmpc_params.yaml"));
+  kmpc::Kinematics kin(std::string(KMPC_URDF_DIR) +
+                       "/Light-duty wheeled robot.urdf");
+  const auto q0 = kmpc::test_fixture_q0();
+  auto pkg = make_pkg(q0, 64);
+  pkg.stage_boundaries.push_back({1, 1, true, false});
+  const auto& q_end = pkg.samples.back();
+
+  kmpc::TrajectoryFollower follower(
+      kin, nullptr, kmpc::policy_from_config(config));
+  ASSERT_TRUE(follower.adopt(pkg, q0, kmpc::Vec18::Zero(), false));
+  follower.step(q_end, 0.02, 5.0, 5.0, 0.98);
+  auto moving = q_end;
+  moving[1] += 0.002;
+  const auto nearing = follower.step(moving, 0.02, 5.02, 5.02, 1.0);
+  EXPECT_NE(nearing.action, kmpc::FollowerAction::Arrived);
+  EXPECT_TRUE(nearing.timeline_frozen);
+  EXPECT_EQ(nearing.settle_stable_ticks, 0);
+
+  // One new stopped frame may be observed by several 50 Hz ticks.
+  const auto once = follower.step(moving, 0.02, 5.04, 5.04, 1.0);
+  EXPECT_EQ(once.settle_stable_ticks, 1);
+  for (double now : {5.06, 5.08}) {
+    const auto duplicate = follower.step(moving, 0.02, 5.04, now, 1.0);
+    EXPECT_EQ(duplicate.settle_stable_ticks, 1);
+    EXPECT_NE(duplicate.action, kmpc::FollowerAction::Arrived);
+  }
+  EXPECT_EQ(follower.step(moving, 0.02, 5.10, 5.10, 1.0).settle_stable_ticks, 2);
+  const auto settled = follower.step(moving, 0.02, 5.12, 5.12, 1.0);
+  EXPECT_EQ(settled.action, kmpc::FollowerAction::Arrived);
+  EXPECT_TRUE(settled.timeline_frozen);
+  EXPECT_TRUE(settled.q_follow.isApprox(q_end));
+}
+
+TEST(TrajectoryAdoption, TerminalSettleTimeoutHoldsTheCertifiedEndpoint) {
+  const auto config = kmpc::Config::load(
+      cfg("joint_limits.yaml"), cfg("kmpc_params.yaml"));
+  kmpc::Kinematics kin(std::string(KMPC_URDF_DIR) +
+                       "/Light-duty wheeled robot.urdf");
+  const auto q0 = kmpc::test_fixture_q0();
+  auto pkg = make_pkg(q0, 65);
+  pkg.stage_boundaries.push_back({1, 1, true, false});
+
+  kmpc::TrajectoryFollower follower(
+      kin, nullptr, kmpc::policy_from_config(config));
+  auto tolerance = follower.settle_tol();
+  tolerance.terminal_wait_max_s = 0.07;
+  follower.set_settle_tol(tolerance);
+  ASSERT_TRUE(follower.adopt(pkg, q0, kmpc::Vec18::Zero(), false));
+  auto outside = pkg.samples.back();
+  outside[1] += 0.03;
+  for (int i = 0; i < 3; ++i) {
+    const double stamp = 5.0 + 0.02 * i;
+    const auto tick = follower.step(outside, 0.02, stamp, stamp, 1.0);
+    EXPECT_EQ(tick.action, kmpc::FollowerAction::Continue);
+    EXPECT_TRUE(tick.timeline_frozen);
+  }
+  const auto expired = follower.step(outside, 0.02, 5.06, 5.06, 1.0);
+  EXPECT_EQ(expired.action, kmpc::FollowerAction::ProtectStop);
+  EXPECT_STREQ(expired.reason, "terminal_settle_timeout");
+  EXPECT_TRUE(expired.q_follow.isApprox(pkg.samples.back()));
 }
 
 TEST(TrajectoryAdoption, BridgeFailHoldsNotExecuteOldPackage) {
@@ -518,4 +589,150 @@ TEST(TrajectoryAdoption, FastAdoptWaitsWhenFeedbackIncomplete) {
   EXPECT_FALSE(dec.ok);
   EXPECT_TRUE(dec.wait_for_stable);
   EXPECT_STREQ(dec.reason, "feedback_incomplete");
+}
+
+kmpc::MotionTask left_r2_segmented_identity_task(
+    const kmpc::MotionConstraintPolicy& policy, const std::string& urdf) {
+  kmpc::MotionTask task;
+  task.generation = 1795068779604067949ULL;
+  task.q << 0.69815, -0.87264, -0.17455, -0.02614, -0.00171, 0.51533,
+      -0.13652, -2.12658, -1.27523, -0.24291, 0.01394, -0.00171, 0.51533,
+      0.13652, -2.12658, 1.27523, -0.24292, 0.01395;
+  task.left = true;
+  task.frame = kmpc::kEeFrameLeft;
+  const kmpc::Vec4 flange = kmpc::tool_to_flange_quat_xyzw(kmpc::Vec4(
+      0.778376915, 0.229195584, -0.312912199, 0.493644324));
+  kmpc::append_production_prep_lin_stages(
+      &task, kmpc::Vec3(0.456071795, 0.272798503, 0.715),
+      kmpc::Vec3(0.456071795, 0.272798503, 0.565), flange, false);
+  kmpc::seal_motion_task_identity(&task, urdf, false, policy);
+  return task;
+}
+
+TEST(TrajectoryAdoption, SegmentedTwoStagePassesV2IdentityGate) {
+  // 20261119T061100Z / r2: segmented join must carry model/limits digests through
+  // real PlannerWorker or kmpc_node rejects with stale_or_mismatch while plan.ok.
+  const std::string urdf =
+      std::string(KMPC_URDF_DIR) + "/Light-duty wheeled robot.urdf";
+  const auto config = kmpc::Config::load(
+      cfg("joint_limits.yaml"), cfg("kmpc_params.yaml"));
+  auto policy = kmpc::policy_from_config(config, 0.3);
+  kmpc::MotionTask task = left_r2_segmented_identity_task(policy, urdf);
+  const kmpc::V2TaskId req_id{
+      task.generation,
+      kmpc::motion_task_digest(task)};
+  kmpc::WholeBodyGuards guards(config.params, task.q[kmpc::kIdxYaw]);
+  kmpc::Kinematics kin(urdf);
+  kmpc::RobotState state;
+  state.q = task.q;
+  state.fresh = true;
+
+  kmpc::PlannerWorker worker(urdf, config);
+  worker.start();
+  worker.submit_snapshot(task, state, policy, worker.default_weights(),
+                         kmpc::kPlannerBudgetMs);
+  const auto submitted_seq = worker.submitted_seq();
+  kmpc::FastPlanResult result;
+  bool got = false;
+  for (int i = 0; i < 400 && !got; ++i) {
+    if (worker.try_take(result)) {
+      got = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  worker.stop();
+  ASSERT_TRUE(got) << "PlannerWorker timeout";
+  ASSERT_TRUE(result.ok) << result.reason << " " << result.report;
+  EXPECT_NE(result.report.find("segmented=1"), std::string::npos);
+  EXPECT_EQ(result.package.stage_boundaries.size(), 2u);
+  EXPECT_GE(result.package.samples.size(), 2u);
+  EXPECT_TRUE(result.package.certificate.passed);
+  EXPECT_EQ(result.generation, task.generation);
+  EXPECT_EQ(result.task_digest, req_id.digest);
+  EXPECT_EQ(result.package.task_digest, req_id.digest);
+  EXPECT_EQ(result.package.generation, task.generation);
+  EXPECT_NE(result.package.model_digest, 0u);
+  EXPECT_NE(result.limits_digest, 0u);
+  EXPECT_EQ(result.package.limits_digest, kmpc::limits_digest_of(policy));
+  EXPECT_EQ(result.package.model_digest, result.model_digest);
+  EXPECT_EQ(result.package.limits_digest, result.limits_digest);
+  for (int j = 0; j < kmpc::kNDof; ++j) {
+    EXPECT_NEAR(result.package.start_q[j], task.q[j], 1e-9) << j;
+  }
+
+  const bool pkg_ok =
+      kmpc::v2_worker_package_fields_ok(result, task.generation);
+  ASSERT_TRUE(pkg_ok);
+
+  kmpc::V2SubmitGate gate;
+  gate.note_submitted(req_id, submitted_seq);
+  const auto take = gate.on_worker_result(
+      req_id, result.generation, result.task_digest, result.submit_seq,
+      result.ok, pkg_ok);
+  ASSERT_TRUE(take.adopt) << take.reject_reason;
+  ASSERT_TRUE(take.identity_ok);
+
+  const double now_s = 10.2;
+  kmpc::FeedbackRing18 ring;
+  for (int i = 1; i <= 20; ++i) {
+    ring.push(task.q, 10.0 + i * 0.009);
+  }
+  kmpc::PlanStartSnapshot start;
+  start.q_plan_start = task.q;
+  start.q_meas_start = task.q;
+  start.has_meas_start = true;
+  const auto fast = kmpc::evaluate_fast_adopt(
+      result.package, start, task.q, true, 10.18, task.q, true, ring, now_s,
+      0.01, policy.dq_max, 0.004);
+  ASSERT_TRUE(fast.ok) << fast.reason;
+  kmpc::TrajectoryFollower follower(kin, &guards, policy);
+  std::string adopt_why;
+  ASSERT_TRUE(follower.adopt(result.package, task.q, kmpc::Vec18::Zero(), false,
+                             kmpc::kAdoptStartQTolRad, 0.5, &adopt_why))
+      << adopt_why;
+  gate.note_adopted(req_id, result.submit_seq, result.package.path_id);
+  EXPECT_EQ(gate.counters().submits, 1u);
+  EXPECT_EQ(gate.counters().adopts, 1u);
+  EXPECT_NE(gate.active_path_id(), 0u);
+
+  const kmpc::Vec18 q0_saved = task.q;
+  auto expect_reject = [&](const char* label, kmpc::FastPlanResult mutated,
+                           bool should_adopt) {
+    const bool fields_ok =
+        kmpc::v2_worker_package_fields_ok(mutated, task.generation);
+    kmpc::V2SubmitGate g;
+    g.note_submitted(req_id, submitted_seq);
+    const auto d = g.on_worker_result(
+        req_id, mutated.generation, mutated.task_digest, mutated.submit_seq,
+        mutated.ok, fields_ok);
+    EXPECT_EQ(d.adopt, should_adopt) << label << " " << d.reject_reason;
+    if (!should_adopt) {
+      EXPECT_STREQ(d.reject_reason, "stale_or_mismatch");
+    }
+  };
+
+  kmpc::FastPlanResult missing_model = result;
+  missing_model.model_digest = missing_model.package.model_digest = 0;
+  expect_reject("missing_model_digest", missing_model, false);
+
+  kmpc::FastPlanResult missing_limits = result;
+  missing_limits.limits_digest = missing_limits.package.limits_digest = 0;
+  expect_reject("missing_limits_digest", missing_limits, false);
+
+  kmpc::FastPlanResult digest_mismatch = result;
+  ++digest_mismatch.task_digest;
+  ++digest_mismatch.package.task_digest;
+  expect_reject("task_digest_mismatch", digest_mismatch, false);
+
+  kmpc::FastPlanResult gen_mismatch = result;
+  ++gen_mismatch.generation;
+  expect_reject("generation_mismatch", gen_mismatch, false);
+
+  kmpc::FastPlanResult seq_mismatch = result;
+  ++seq_mismatch.submit_seq;
+  expect_reject("seq_mismatch", seq_mismatch, false);
+
+  // Stale identity must not mutate certified start.
+  EXPECT_NEAR(result.package.start_q[0], q0_saved[0], 1e-9);
 }

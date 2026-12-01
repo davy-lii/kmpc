@@ -44,7 +44,8 @@ void PlannerWorker::start() {
     kin_ = std::make_unique<Kinematics>(urdf_path_);
   }
   guards_ = std::make_unique<WholeBodyGuards>(config_.params, 0.0);
-  optimizer_ = std::make_unique<FastTrajectoryOptimizer>(*kin_, guards_.get());
+  optimizer_ = std::make_unique<FastTrajectoryOptimizer>(
+      *kin_, guards_.get(), &config_.collision);
   thread_ = std::thread([this] { loop(); });
 }
 

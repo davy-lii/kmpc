@@ -23,7 +23,7 @@ from sensor_msgs.msg import JointState
 from std_msgs.msg import Bool, String
 
 try:
-    from xoip_ros2.msg import JointStreamCommand
+    from xoip_ros2.msg import JointStreamCommand, RobotStateCollection
 except Exception as exc:  # noqa: BLE001
     raise SystemExit(
         '找不到 JointStreamCommand。先 source kmpc_cpp/real/setup_real.sh'
@@ -60,6 +60,23 @@ HOME = [
     0.0, -0.61086523820, 0.0, -1.30899693899, 0.0, 0.0, 0.0,
 ]
 SWEEP_R1 = -0.61086523820  # −35°
+
+
+def q18_from_collection(msg: RobotStateCollection) -> Optional[List[float]]:
+    q = [float('nan')] * N
+    hit = 0
+    for robot in msg.robots:
+        sl = SLICE.get(int(robot.robot_id))
+        if sl is None:
+            continue
+        begin, end = sl
+        n = min(end - begin, len(robot.joint_position))
+        for i in range(n):
+            deg = float(robot.joint_position[i])
+            if math.isfinite(deg):
+                q[begin + i] = math.radians(deg)
+                hit += 1
+    return q if hit == N else None
 
 
 def named18(msg: JointState) -> Optional[List[float]]:
@@ -217,7 +234,8 @@ class P2PStream(Node):
         self._dbg = self.create_publisher(JointState, '/kmpc/debug/q', qos)
         self._en = self.create_publisher(Bool, '/kmpc/enable', 10)
         self._st = self.create_publisher(String, '/kmpc/status', 10)
-        self.create_subscription(JointState, '/joint_states', self._on_js, 20)
+        self.create_subscription(
+            RobotStateCollection, '/joint_states_collection', self._on_js, 20)
         self.create_subscription(String, '/xoip/system/alarm', self._on_alarm, 20)
         self.create_timer(self._dt, self._tick)
         self.create_timer(1.0, self._hb)
@@ -234,8 +252,8 @@ class P2PStream(Node):
             '窗口①出现「伺服电机报警」整趟作废，脚本会冻结，不要等驱动自己再上使能。'
         )
 
-    def _on_js(self, msg: JointState) -> None:
-        q = named18(msg)
+    def _on_js(self, msg: RobotStateCollection) -> None:
+        q = q18_from_collection(msg)
         if q is not None:
             self._meas = q
 

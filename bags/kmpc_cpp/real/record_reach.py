@@ -28,12 +28,14 @@ try:
         JointMotionCommand,
         JointStreamCommand,
         RobotState,
+        RobotStateCollection,
         StreamStatus,
     )
 except Exception:  # noqa: BLE001
     JointMotionCommand = None  # type: ignore[misc, assignment]
     JointStreamCommand = None  # type: ignore[misc, assignment]
     RobotState = None  # type: ignore[misc, assignment]
+    RobotStateCollection = None  # type: ignore[misc, assignment]
     StreamStatus = None  # type: ignore[misc, assignment]
 
 JOINT_NAMES: List[str] = [
@@ -92,6 +94,24 @@ _RE_COM_XY = re.compile(
 )
 _RE_MODE = re.compile(r'\bmode=(\S+)')
 _RE_TRACK = re.compile(r'\btracking_state=(\S+)')
+
+
+def _q18_from_collection(msg) -> Optional[List[float]]:
+    """/joint_states_collection: degrees, robot_id 3/1/2 → waist/right/left."""
+    q = [float('nan')] * N
+    hit = 0
+    for robot in msg.robots:
+        sl = ROBOT_SLICE.get(int(robot.robot_id))
+        if sl is None:
+            continue
+        begin, end = sl
+        n = min(end - begin, len(robot.joint_position))
+        for i in range(n):
+            deg = float(robot.joint_position[i])
+            if math.isfinite(deg):
+                q[begin + i] = deg * DEG2RAD
+                hit += 1
+    return q if hit else None
 
 
 def _named18(msg: JointState) -> Optional[List[float]]:
@@ -304,7 +324,10 @@ class ReachRecorder(Node):
             'err_inf_deg', 't_pub_ros', 't_meas_ros',
         ])
 
-        self.create_subscription(JointState, '/joint_states', self._on_js, 50)
+        if RobotStateCollection is None:
+            raise RuntimeError('xoip_ros2/RobotStateCollection 不可用，无法订 /joint_states_collection')
+        self.create_subscription(
+            RobotStateCollection, '/joint_states_collection', self._on_js, 50)
         self.create_subscription(JointState, '/kmpc/debug/q', self._on_cmd, 50)
         self.create_subscription(Float64MultiArray, '/kmpc/debug/dq', self._on_dq, 20)
         self.create_subscription(
@@ -360,8 +383,8 @@ class ReachRecorder(Node):
         self._ev_fp.flush()
         self.get_logger().info(f'event {kind} {detail[:120]}')
 
-    def _on_js(self, msg: JointState) -> None:
-        q = _named18(msg)
+    def _on_js(self, msg) -> None:
+        q = _q18_from_collection(msg)
         if q is None:
             return
         now = self._now()
@@ -717,7 +740,7 @@ class ReachRecorder(Node):
 
     def _heartbeat(self) -> None:
         if self._meas is None:
-            self.get_logger().warn('waiting for /joint_states')
+            self.get_logger().warn('waiting for /joint_states_collection')
             return
         cart = self._parsed.get('cart', '')
         el = self._parsed.get('eL', '')

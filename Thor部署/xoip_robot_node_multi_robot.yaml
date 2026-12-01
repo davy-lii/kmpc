@@ -1,0 +1,15 @@
+/xoip_robot_node:
+  ros__parameters:
+    auto_connect: true
+    local_ip: "192.168.4.2"
+    remote_ip: "192.168.4.4"
+    port: 12345
+    robot_ids: [1, 2, 3, 4]
+    frame_id: "base_link"
+    state_publish_rate: 250.0
+    # 本趟与 kmpc stream_hz=250 配套。不要为了 motion 改回 50/100。
+    stream_control_rate: 250.0
+    # 250 Hz 下约 5 拍。rate 升高必须把超时一起缩短，否则旧命令会按高频率继续灌 SDK。
+    stream_command_timeout_ms: 20
+    global_speed: 10.0
+
