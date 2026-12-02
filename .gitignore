@@ -13,3 +13,11 @@ kmpc_cpp/
 /bags/*
 !/bags/kmpc_cpp/
 !/bags/kmpc_msgs/
+
+# In-tree CMake/CTest outputs. bags/kmpc_cpp itself stays tracked.
+CMakeFiles/
+CMakeCache.txt
+CTestConfiguration.ini
+CTestCustom.cmake
+tmp-cxx-standard.cpp
+test_*_include.cmake
