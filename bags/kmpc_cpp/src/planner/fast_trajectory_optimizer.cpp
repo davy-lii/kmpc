@@ -1046,7 +1046,11 @@ class V2Solver {
     seed_ik_ms_ += cand->seed_ms;
 
     const double t_sqp0 = elapsed_ms();
-    if (external_seed) {
+    if (small_yaw_descent_ && seed_certified) {
+      // The sequential IK already meets the geometry. The soft-cost pass can
+      // introduce extra joint reversals before full path certification.
+      digest << " | short_descent_seed=kept";
+    } else if (external_seed) {
       // A coarse chain already inside the task sphere stays. Polishing it
       // can walk the hand back off that sphere.
       if (!seed_certified) {
@@ -5089,15 +5093,58 @@ FastPlanResult FastTrajectoryOptimizer::plan(
       const auto pose = kin_.fk(resolved.q, task.frame);
       const Vec3 tcp = pose.col(3).head<3>();
       const Vec3 delta = goal.position - tcp;
-      // The legacy single-pose message is an endpoint request. Long oblique
-      // descents are approaches; short insertion, lift and retreat stay LIN.
-      if (delta.norm() <= kReachLimitM && delta.z() < -0.25 &&
-          delta.head<2>().norm() > -0.20 * delta.z()) {
+      const double xy = delta.head<2>().norm();
+      const bool above_waist =
+          tcp.z() > kin_.fk_pos(resolved.q, "Body_Link").z() + 0.05;
+      const bool high_approach = above_waist && xy >= 0.22 &&
+                                 delta.z() <= -0.02 && delta.z() >= -0.20;
+      const bool high_descent = above_waist && delta.z() <= -0.08 &&
+                                lin_is_short_vertical(tcp, goal);
+      // A legacy waypoint names the endpoint pose and the stop. It does not
+      // name a Cartesian line. Once the waist-arm posture reaches that pose,
+      // a line and its per-sample orientation solve only conflict with it.
+      if ((high_approach || high_descent) && delta.norm() <= kReachLimitM) {
         goal.geometry = TaskGeometry::Ptp;
-        const double budget = deadline_ms < 0.0 ? 500.0 : 0.5 * deadline_ms;
-        result = plan_single_squat_approach(kin_, *guards_, resolved, policy,
-                                           weights, budget, collision_);
-      } else if (delta.z() < 0.0 && lin_is_short_vertical(tcp, goal) &&
+        const double budget = deadline_ms < 0.0 ? 250.0
+                                                 : std::min(250.0, deadline_ms);
+        result = plan_grasp_posture(kin_, *guards_, resolved, policy, weights,
+                                    high_descent, budget, collision_);
+        result.task_digest = motion_task_digest(task);
+        if (result.ok) result.package.task_digest = result.task_digest;
+        result.total_ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - start).count();
+        return result;
+      }
+      // A waypoint names the endpoint and the stop. A drop past 250 mm is
+      // not an insertion corridor, so it is not a line. Plan one Z-squat
+      // posture and one joint path. A failed posture is the result; do not
+      // reopen a Cartesian line and its waist-share gate.
+      if (delta.norm() <= kReachLimitM && delta.z() < -0.25) {
+        goal.geometry = TaskGeometry::Ptp;
+        const double budget = deadline_ms < 0.0 ? 1000.0 : deadline_ms;
+        // A target on the other side of the body is one turn plus one squat.
+        // Searching the ordinary 20° yaw box first cannot put the shoulder
+        // within arm reach, and it spends the planning budget.
+        const bool cross_body = task.left ? goal.position.y() < -0.05
+                                          : goal.position.y() > 0.05;
+        if (!cross_body) {
+          result = plan_single_squat_approach(kin_, *guards_, resolved, policy,
+                                             weights, budget, collision_);
+        } else {
+          MotionConstraintPolicy reach = policy;
+          constexpr double kReachYawRad = 90.0 * kPi / 180.0;
+          reach.yaw_abs_max_rad = std::max(reach.yaw_abs_max_rad, kReachYawRad);
+          reach.yaw_limited = true;
+          result = plan_single_squat_approach(kin_, *guards_, resolved, reach,
+                                             weights, budget, collision_, true);
+        }
+        result.task_digest = motion_task_digest(task);
+        if (result.ok) result.package.task_digest = result.task_digest;
+        result.total_ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - start).count();
+        return result;
+      }
+      if (delta.z() < 0.0 && lin_is_short_vertical(tcp, goal) &&
                  lin_holds_tool_orientation(
                      tcp, rot_to_quat_xyzw(pose.block<3, 3>(0, 0)), goal)) {
         // For a short aligned descent, let the sagittal waist and arm

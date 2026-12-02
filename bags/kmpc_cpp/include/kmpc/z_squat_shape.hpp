@@ -74,10 +74,18 @@ bool build_single_descent_waist_path(const Kinematics& kin, const MotionTask& ta
                                     double drop_share, double pitch_rad,
                                     WaistZPath* out);
 
+// Endpoint postures for one grasp approach or short descent. The caller
+// supplies the yaw to keep; this search does not add a Cartesian line.
+JointCurve search_grasp_postures(const Kinematics& kin, const MotionTask& task,
+                                const MotionConstraintPolicy& policy,
+                                bool vertical, double yaw,
+                                const std::chrono::steady_clock::time_point& deadline);
+
 JointCurve search_single_approach_poses(
     const Kinematics& kin, const MotionTask& task,
     const MotionConstraintPolicy& policy, double pitch_delta_rad,
-    const std::chrono::steady_clock::time_point& deadline);
+    const std::chrono::steady_clock::time_point& deadline,
+    bool full_yaw_span = false);
 
 // One coarse PREP→LIN chain. Coarse success only means the chain is worth a
 // constrained refine; it is not the selected plan.

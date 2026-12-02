@@ -5,6 +5,7 @@
 #include "kmpc/trajectory_validator.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <sstream>
 #include <vector>
@@ -62,7 +63,8 @@ struct FoldPick {
 FoldPick pick_fold(const Kinematics& kin, const Vec18& q0, double z_goal,
                    double pitch_goal, int fold_sign, const Vec18& lo,
                    const Vec18& hi, double pitch_lim, double amin,
-                   double bmin, double amax = 0.55, double bmax = 0.80) {
+                   double bmin, double amax = 0.55, double bmax = 0.80,
+                   double max_dx = 1.0e9) {
   const double x0 = kin.fk_pos(q0, "Body_Link").x();
   FoldPick best;
   double best_err = 1e9;
@@ -89,6 +91,7 @@ FoldPick pick_fold(const Kinematics& kin, const Vec18& q0, double z_goal,
     const Vec3 p = kin.fk_pos(q, "Body_Link");
     const double ez = std::abs(p.z() - z_goal);
     const double dx = std::abs(p.x() - x0);
+    if (dx > max_dx) return;
     const bool better_z = ez < best_err - 5e-4;
     const bool tie_x = std::abs(ez - best_err) <= 5e-4 && dx < best_dx;
     if (better_z || tie_x) {
@@ -812,10 +815,57 @@ bool solve_directed_chain(const Kinematics& kin, const MotionTask& task,
 
 }  // namespace
 
+JointCurve search_grasp_postures(const Kinematics& kin, const MotionTask& task,
+                                const MotionConstraintPolicy& policy,
+                                bool vertical, double yaw,
+                                const std::chrono::steady_clock::time_point& deadline) {
+  JointCurve poses;
+  const auto& target = task.stages.front();
+  const Vec3 body = kin.fk_pos(task.q, "Body_Link");
+  const double drop = kin.fk_pos(task.q, task.frame).z() - target.position.z();
+  const double pitch = task.q.head<3>().sum();
+  const double pitch_lim = pitch_envelope_rad(pitch, -drop, policy);
+  Vec18 lo;
+  Vec18 hi;
+  joint_effective_recovery_limits(task.q, policy, lo, hi);
+  const int sign = fold_sign_from_geometry(kin, task.q, lo, hi);
+  const double amax = sign > 0 ? hi[0] - task.q[0] : task.q[0] - lo[0];
+  const double bmax = sign > 0 ? task.q[1] - lo[1] : hi[1] - task.q[1];
+  const int arm = task.left ? kSliceLeft.begin : kSliceRight.begin;
+  std::vector<int> joints;
+  for (int j = 0; j < kNArm; ++j) joints.push_back(arm + j);
+
+  const auto depths = vertical ? std::array{0.045, 0.025, 0.065, 0.0}
+                               : std::array{0.065, 0.045, 0.085, 0.030};
+  for (double depth : depths) {
+    if (std::chrono::steady_clock::now() >= deadline) break;
+    Vec18 q = task.q;
+    if (depth > 0.0) {
+      auto fold = pick_fold(kin, task.q, body.z() - depth, pitch, sign, lo, hi,
+                            pitch_lim, 0.05, 0.05, amax, bmax);
+      if (!fold.ok || std::abs(kin.fk_pos(fold.q, "Body_Link").x() - body.x()) > 0.060) {
+        continue;
+      }
+      q = fold.q;
+    }
+    q[kIdxYaw] = yaw;
+    if (joint_violates_effective_work_box(q, task.q, policy) ||
+        !ik_tcp_arm(kin, task.frame, &q, target.position, target.quat, joints,
+                    lo, hi, kIdxYaw, arm + 3, 0, 2, yaw, task.q[arm + 3],
+                    50, nullptr, nullptr, false, pitch, pitch_lim, &task.q,
+                    nullptr, target.position_tol_m, -1, -1, 0.0, 0.0)) {
+      continue;
+    }
+    if (std::abs(q[arm] - task.q[arm]) > kPi / 2.0) continue;
+    poses.push_back(q);
+  }
+  return poses;
+}
+
 JointCurve search_single_approach_poses(
     const Kinematics& kin, const MotionTask& task,
     const MotionConstraintPolicy& policy, double pitch_delta_rad,
-    const std::chrono::steady_clock::time_point& deadline) {
+    const std::chrono::steady_clock::time_point& deadline, bool full_yaw_span) {
   JointCurve poses;
   const auto& target = task.stages.front();
   const double tcp_drop = kin.fk_pos(task.q, task.frame).z() - target.position.z();
@@ -831,8 +881,12 @@ JointCurve search_single_approach_poses(
   const double bmax = sign > 0 ? task.q[1] - lo[1] : hi[1] - task.q[1];
   const int arm = task.left ? kSliceLeft.begin : kSliceRight.begin;
   const double yaw0 = task.q[kIdxYaw];
+  // Ordinary approaches stay inside two thirds of the task yaw box.
+  // A cross-body retry uses the whole box the caller already widened.
   const double yaw_span = policy.yaw_limited
-      ? (2.0 / 3.0) * policy.yaw_abs_max_rad : deg_to_rad(20.0);
+      ? (full_yaw_span ? policy.yaw_abs_max_rad
+                       : (2.0 / 3.0) * policy.yaw_abs_max_rad)
+      : deg_to_rad(20.0);
   lo[kIdxYaw] = std::max(lo[kIdxYaw], yaw0 - yaw_span);
   hi[kIdxYaw] = std::min(hi[kIdxYaw], yaw0 + yaw_span);
   if (lo[kIdxYaw] > hi[kIdxYaw]) return poses;
@@ -840,21 +894,30 @@ JointCurve search_single_approach_poses(
   for (int j = 0; j < kNArm; ++j) joints.push_back(arm + j);
   auto waist_arm_joints = joints;
   waist_arm_joints.insert(waist_arm_joints.end(), {0, 1});
+  // Yaw is locked to the seed. Leaving it in the step lets the solver
+  // spend the correction on a joint that is immediately put back.
+  std::vector<int> arm_only;
+  for (int j = 0; j < kNArm; ++j) arm_only.push_back(arm + j);
+  auto arm_and_waist = arm_only;
+  arm_and_waist.insert(arm_and_waist.end(), {0, 1});
 
   const auto solve = [&](Vec18 q, bool tune_waist) {
     if (std::chrono::steady_clock::now() >= deadline) return false;
     if (waist_opposition(task.q, q) < kZSquatMinOppRad ||
         (q.head<3>().array() < lo.head<3>().array()).any() ||
-        (q.head<3>().array() > hi.head<3>().array()).any()) return false;
-    q = q.cwiseMax(lo).cwiseMin(hi);
-    const double yaw = q[kIdxYaw];
-    const auto& active = tune_waist ? waist_arm_joints : joints;
-    if (!ik_tcp_arm(kin, task.frame, &q, target.position, target.quat, active,
-                    lo, hi, kIdxYaw, arm + 3, 0, 2, yaw, task.q[arm + 3],
-                    65, nullptr, nullptr, tune_waist, pitch, pitch_lim, &task.q,
-                    nullptr, target.position_tol_m, arm + 5, -1, 0.0, 0.0)) {
+        (q.head<3>().array() > hi.head<3>().array()).any()) {
       return false;
     }
+    q = q.cwiseMax(lo).cwiseMin(hi);
+    const double yaw = q[kIdxYaw];
+    const auto& active = full_yaw_span ? (tune_waist ? arm_and_waist : arm_only)
+                                       : (tune_waist ? waist_arm_joints : joints);
+    const bool hit = ik_tcp_arm(
+        kin, task.frame, &q, target.position, target.quat, active, lo, hi,
+        kIdxYaw, arm + 3, 0, 2, yaw, task.q[arm + 3], 65, nullptr, nullptr,
+        tune_waist, pitch, pitch_lim, &task.q, nullptr, target.position_tol_m,
+        arm + 5, -1, 0.0, 0.0);
+    if (!hit) return false;
     const auto pose = kin.fk(q, task.frame);
     if (ori_error_xyzw(target.quat, rot_to_quat_xyzw(pose.block<3, 3>(0, 0))).norm() >
             target.orientation_tol_rad ||
@@ -877,15 +940,26 @@ JointCurve search_single_approach_poses(
     // nearby targets, adjust J1/J2 at the same pitch before changing pitch.
     if (!solve(q, false)) solve(q, true);
   }
-  for (double share : {0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45}) {
+  // Same squat shares either way. A cross-body turn uses the whole yaw
+  // box toward that side, including the box edge. The opposite turn cannot
+  // bring this shoulder to the target.
+  const double shares[] = {0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45};
+  const double ordinary_yaw[] = {0.0, -0.5, 0.5, -0.9, 0.9};
+  const double turn_dir = task.left ? -1.0 : 1.0;
+  const double cross_yaw[] = {0.0, 0.5 * turn_dir, 0.9 * turn_dir, 1.0 * turn_dir};
+  const double* yaw_scales = full_yaw_span ? cross_yaw : ordinary_yaw;
+  const int n_yaw = full_yaw_span ? 4 : 5;
+  for (double share : shares) {
     if (std::chrono::steady_clock::now() >= deadline) break;
-    const auto waist = pick_fold(kin, task.q, body_z0 - share * tcp_drop, pitch,
-                                 sign, lo, hi, pitch_lim, 0.05, 0.05, amax, bmax);
-    if (!waist.ok) continue;
-    for (double yaw_scale : {0.0, -0.5, 0.5, -0.9, 0.9}) {
+    const auto waist = pick_fold(
+        kin, task.q, body_z0 - share * tcp_drop, pitch, sign, lo, hi, pitch_lim,
+        0.05, 0.05, amax, bmax, full_yaw_span ? 0.060 : 1.0e9);
+    if (!waist.ok && !(full_yaw_span && waist.a > 0.0)) continue;
+    for (int k = 0; k < n_yaw; ++k) {
       Vec18 q = waist.q;
-      q[kIdxYaw] = yaw0 + yaw_scale * yaw_span;
-      solve(q, false);
+      q[kIdxYaw] = yaw0 + yaw_scales[k] * yaw_span;
+      const bool edge = std::abs(yaw_scales[k]) >= 0.9;
+      if (!solve(q, false) && full_yaw_span && edge) solve(q, true);
     }
   }
   const Vec18 speed = policy.dq_max.cwiseMax(1e-6);

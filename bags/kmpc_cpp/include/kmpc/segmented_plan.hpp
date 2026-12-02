@@ -22,12 +22,21 @@ FastPlanResult plan_two_stage_prep_lin(
     const TrajectoryCostWeights& weights, double deadline_ms,
     const CollisionSpec* collision = nullptr);
 
+// Endpoint posture for one high grasp approach or short descent. The joint
+// path may arc. It does not add a Cartesian line or per-sample orientation IK.
+FastPlanResult plan_grasp_posture(const Kinematics& kin, const WholeBodyGuards& guards,
+                                 const MotionTask& task,
+                                 const MotionConstraintPolicy& policy,
+                                 const TrajectoryCostWeights& weights, bool vertical,
+                                 double deadline_ms, const CollisionSpec* collision);
+
 // A single approach uses only the current hand target. It stops before any
 // incoming request can start the next segment.
 FastPlanResult plan_single_squat_approach(
     const Kinematics& kin, const WholeBodyGuards& guards, const MotionTask& task,
     const MotionConstraintPolicy& policy, const TrajectoryCostWeights& weights,
-    double deadline_ms, const CollisionSpec* collision);
+    double deadline_ms, const CollisionSpec* collision,
+    bool full_yaw_span = false);
 
 // Same final time law + 250 Hz certificate used after the PREP/LIN splice.
 // samples are path nodes; stage_boundaries.sample_index indexes those nodes.

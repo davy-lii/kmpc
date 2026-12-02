@@ -1,5 +1,6 @@
 #include "kmpc/segmented_plan.hpp"
 
+#include "kmpc/collision_query.hpp"
 #include "kmpc/j4_action_direction.hpp"
 #include "kmpc/self_collision.hpp"
 #include "kmpc/time_parameterizer.hpp"
@@ -1028,10 +1029,73 @@ FastPlanResult time_and_certify_joint_path(
                                          deadline_ms, profile, false);
 }
 
+FastPlanResult plan_grasp_posture(const Kinematics& kin, const WholeBodyGuards& guards,
+                                 const MotionTask& task,
+                                 const MotionConstraintPolicy& policy,
+                                 const TrajectoryCostWeights& weights, bool vertical,
+                                 double deadline_ms, const CollisionSpec* collision) {
+  using Clock = std::chrono::steady_clock;
+  const auto deadline = Clock::now() + std::chrono::duration_cast<Clock::duration>(
+      std::chrono::duration<double, std::milli>(deadline_ms));
+  const auto budget_left = [&] {
+    return std::chrono::duration<double, std::milli>(deadline - Clock::now()).count();
+  };
+  const auto& goal = task.stages.front();
+  const Vec3 start = kin.fk_pos(task.q, task.frame);
+  const Vec3 body_start = kin.fk_pos(task.q, "Body_Link");
+  const Vec3 delta = goal.position - start;
+  const Vec3 direction = delta.normalized();
+  const int intervals = std::max(8, static_cast<int>(std::ceil(delta.norm() / 0.012)));
+  StageBoundary end;
+  end.sample_index = intervals;
+  end.stage_id = goal.stage_id;
+  end.stop_required = true;
+  end.position_tol_m = goal.position_tol_m;
+  end.orientation_tol_rad = goal.orientation_tol_rad;
+  end.has_orientation = goal.has_orientation;
+
+  FastPlanResult last;
+  last.reason = "grasp_posture_no_pose";
+  const double yaw0 = task.q[kIdxYaw];
+  const double yaw_inward = std::copysign(std::max(0.0, std::abs(yaw0) - deg_to_rad(5.0)), yaw0);
+  for (double yaw : {yaw0, yaw_inward}) {
+    const auto poses = search_grasp_postures(kin, task, policy, vertical, yaw, deadline);
+    for (const auto& pose : poses) {
+      if (budget_left() <= 0.0) return last;
+      JointCurve curve;
+      curve.reserve(intervals + 1);
+      double progress = 0.0;
+      for (int i = 0; i <= intervals; ++i) {
+        const Vec18 q = task.q + (static_cast<double>(i) / intervals) * (pose - task.q);
+        const Vec3 hand = kin.fk_pos(q, task.frame) - start;
+        const Vec3 body = kin.fk_pos(q, "Body_Link") - body_start;
+        const double forward = direction.dot(hand);
+        // Keep moving toward the endpoint. A descent stays inside a 35 mm
+        // horizontal working area; the path is not required to be a line.
+        if (forward < progress - 0.003 || std::abs(body.x()) > 0.060 ||
+            start.z() + hand.z() < goal.position.z() - goal.position_tol_m ||
+            (vertical && hand.head<2>().norm() > 0.035)) break;
+        progress = std::max(progress, forward);
+        curve.push_back(q);
+      }
+      if (curve.size() != static_cast<std::size_t>(intervals + 1)) continue;
+      last = time_and_certify_joint_path_impl(kin, guards, task, policy, weights,
+          curve, {end}, collision, budget_left(), TimeLawProfile::Default, true);
+      if (last.ok) {
+        last.candidate_digest = vertical ? "grasp_posture=descent" : "grasp_posture=approach";
+        last.package.quality_report = last.candidate_digest;
+        return last;
+      }
+    }
+    if (yaw_inward == yaw0) break;
+  }
+  return last;
+}
+
 FastPlanResult plan_single_squat_approach(
     const Kinematics& kin, const WholeBodyGuards& guards, const MotionTask& task,
     const MotionConstraintPolicy& policy, const TrajectoryCostWeights& weights,
-    double deadline_ms, const CollisionSpec* collision) {
+    double deadline_ms, const CollisionSpec* collision, bool full_yaw_span) {
   using Clock = std::chrono::steady_clock;
   const auto start = Clock::now();
   const auto deadline = start + std::chrono::duration_cast<Clock::duration>(
@@ -1054,7 +1118,7 @@ FastPlanResult plan_single_squat_approach(
                          4.0, 8.0, 12.0, 16.0, 20.0}) {
     if (budget_left() <= 0.0) break;
     const auto poses = search_single_approach_poses(
-        kin, task, policy, deg_to_rad(offset), deadline);
+        kin, task, policy, deg_to_rad(offset), deadline, full_yaw_span);
     for (const Vec18& end_pose : poses) {
       if (budget_left() <= 0.0) break;
       const int intervals = std::max(8, static_cast<int>(std::ceil(distance / 0.012)));
@@ -1084,6 +1148,16 @@ FastPlanResult plan_single_squat_approach(
       shape.start_q = task.q;
       shape.samples = samples;
       if (!check_prep_z_squat_shape(task, shape, kin, end.sample_index).ok) continue;
+      // The 250 Hz certificate walks the whole send grid. A joint node that
+      // is already inside the stop distance fails that certificate, so reject
+      // it before building the time law.
+      if (collision != nullptr) {
+        std::string fault;
+        if (!curve_samples_clear(samples, kin, *collision, nullptr, nullptr, &fault)) {
+          if (!result.ok) result.reason = fault;
+          continue;
+        }
+      }
       double coarse_duration_s = 0.0;
       auto plan = time_and_certify_joint_path_impl(
           kin, guards, task, policy, weights, samples, {end}, collision,
@@ -1098,6 +1172,7 @@ FastPlanResult plan_single_squat_approach(
         best_coarse_duration_s = coarse_duration_s;
         plan.candidate_digest = offset == 0.0 ? "single_approach=z_fold"
                                               : "single_approach=z_fold_and_pitch";
+        if (full_yaw_span) plan.candidate_digest += " yaw_to_target=1";
         plan.package.quality_report = plan.candidate_digest;
         result = std::move(plan);
       }
