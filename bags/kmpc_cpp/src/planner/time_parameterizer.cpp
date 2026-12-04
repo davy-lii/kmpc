@@ -1,6 +1,7 @@
 #include "kmpc/time_parameterizer.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -237,6 +238,55 @@ void set_smooth_stop_law(double length, double speed_cap, double accel_cap,
   law.d2s_dt2.assign(law.s.size(), 0.0);
 }
 
+// A uniform joint line turns each joint's limits into constant scalar
+// limits. Integrate constant-jerk phases and store their shared derivatives
+// so the execution interpolator reproduces the S-curve without a step in
+// acceleration at a phase boundary.
+void set_linear_joint_stop_law(double length, double speed_cap,
+                               double accel_cap, double jerk_cap,
+                               TimeLawTable& law) {
+  const double accel_ramp = accel_cap / jerk_cap;
+  const double ramp_speed = accel_cap * accel_ramp;
+  const double triangular_speed = std::cbrt(length * length * jerk_cap / 4.0);
+  // When acceleration reaches its cap, a zero-cruise move satisfies
+  // length = speed * (speed / accel_cap + accel_ramp).
+  const double short_move_speed = triangular_speed <= ramp_speed
+      ? triangular_speed
+      : 2.0 * length * accel_cap /
+            (ramp_speed + std::sqrt(ramp_speed * ramp_speed +
+                                    4.0 * length * accel_cap));
+  const double speed = std::min(speed_cap, short_move_speed);
+  const double jerk_time = std::min(accel_ramp, std::sqrt(speed / jerk_cap));
+  const double accel_time = std::max(0.0, speed / accel_cap - jerk_time);
+  const double cruise_time = std::max(0.0, length / speed - 2.0 * jerk_time - accel_time);
+  const std::array phase_times{
+      jerk_time, accel_time, jerk_time, cruise_time, jerk_time, accel_time, jerk_time};
+  const std::array phase_jerks{jerk_cap, 0.0, -jerk_cap, 0.0, -jerk_cap, 0.0, jerk_cap};
+
+  law.s = {0.0};
+  law.t_s = {0.0};
+  law.ds_dt = {0.0};
+  law.d2s_dt2 = {0.0};
+  double position = 0.0;
+  double velocity = 0.0;
+  double acceleration = 0.0;
+  for (std::size_t i = 0; i < phase_times.size(); ++i) {
+    const double dt = phase_times[i];
+    if (dt <= 1e-10) continue;
+    const double jerk = phase_jerks[i];
+    position += dt * (velocity + dt * (0.5 * acceleration + dt * jerk / 6.0));
+    velocity += dt * (acceleration + 0.5 * dt * jerk);
+    acceleration += dt * jerk;
+    law.t_s.push_back(law.t_s.back() + dt);
+    law.s.push_back(position / length);
+    law.ds_dt.push_back(velocity / length);
+    law.d2s_dt2.push_back(acceleration / length);
+  }
+  law.s.back() = 1.0;
+  law.ds_dt.back() = 0.0;
+  law.d2s_dt2.back() = 0.0;
+}
+
 
 void scale_time_law(TimeLawTable* law, double stretch) {
   if (!(stretch > 1.0) || law == nullptr) {
@@ -441,8 +491,12 @@ TimeLawTable TimeParameterizer::compute(
         } catch (const std::exception&) {
         }
       }
-      set_smooth_stop_law(static_cast<double>(n - 1), v_cruise, a_use,
-                          j_use, out);
+      const double length = static_cast<double>(n - 1);
+      if (profile == TimeLawProfile::LinearJointStop) {
+        set_linear_joint_stop_law(length, v_cruise, a_use, j_use, out);
+      } else {
+        set_smooth_stop_law(length, v_cruise, a_use, j_use, out);
+      }
       out.duration_s = out.t_s.back();
       out.duration_before_s = out.duration_s;
       if (kin != nullptr && collision != nullptr && collision->enable) {

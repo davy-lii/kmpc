@@ -74,6 +74,11 @@ bool build_single_descent_waist_path(const Kinematics& kin, const MotionTask& ta
                                     double drop_share, double pitch_rad,
                                     WaistZPath* out);
 
+// Solve one native flange pose with the measured shoulder kept stationary.
+bool solve_fixed_waist_endpoint(const Kinematics& kin, const MotionTask& task,
+                                const MotionConstraintPolicy& policy, Vec18* endpoint,
+                                const WristFoldSpec* wrist_limit = nullptr);
+
 // Endpoint postures for one grasp approach or short descent. The caller
 // supplies the yaw to keep; this search does not add a Cartesian line.
 JointCurve search_grasp_postures(const Kinematics& kin, const MotionTask& task,

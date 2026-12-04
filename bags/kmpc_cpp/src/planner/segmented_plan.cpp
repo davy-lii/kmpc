@@ -816,8 +816,13 @@ void advance_early_squat(const Kinematics& kin, double body_z0,
   if (intervals < 4) return;
   const std::size_t early = intervals / 4;
   const double drop = body_z0 - kin.fk_pos(samples.back(), "Body_Link").z();
-  const double required = kZSquatEarlyPrepDropShare * std::max(0.0, drop);
-  if (body_z0 - kin.fk_pos(samples[early], "Body_Link").z() >= required) return;
+  const bool rising = drop <= 1e-4;
+  const double travel = std::abs(drop);
+  const double required = kZSquatEarlyPrepDropShare * travel;
+  const double early_body = rising
+      ? kin.fk_pos(samples[early], "Body_Link").z() - body_z0
+      : body_z0 - kin.fk_pos(samples[early], "Body_Link").z();
+  if (travel <= 1e-4 || early_body >= required) return;
 
   const double s_early = static_cast<double>(early) / intervals;
   const double remaining = 1.0 - s_early;
@@ -829,7 +834,9 @@ void advance_early_squat(const Kinematics& kin, double body_z0,
   for (int i = 0; i < 10; ++i) {
     const double w = 0.5 * (lo + hi);
     probe.head<3>() = waist_start + w * waist_travel;
-    if (body_z0 - kin.fk_pos(probe, "Body_Link").z() >= required) {
+    const double moved = rising ? kin.fk_pos(probe, "Body_Link").z() - body_z0
+                                : body_z0 - kin.fk_pos(probe, "Body_Link").z();
+    if (moved >= required) {
       hi = w;
     } else {
       lo = w;
@@ -1029,6 +1036,52 @@ FastPlanResult time_and_certify_joint_path(
                                          deadline_ms, profile, false);
 }
 
+FastPlanResult plan_fixed_waist_endpoint(
+    const Kinematics& kin, const WholeBodyGuards& guards, const MotionTask& task,
+    const MotionConstraintPolicy& policy, const TrajectoryCostWeights& weights,
+    double deadline_ms, const CollisionSpec* collision) {
+  FastPlanResult result;
+  result.reason = "fixed_waist_no_pose";
+  if (deadline_ms == 0.0) return result;
+  const auto start = std::chrono::steady_clock::now();
+  const WristFoldSpec* wrist_limit = collision != nullptr && collision->enable &&
+      !collision->pairs.empty() ? &collision->wrist : nullptr;
+  Vec18 endpoint;
+  if (!solve_fixed_waist_endpoint(kin, task, policy, &endpoint, wrist_limit)) return result;
+
+  // Each arm joint makes one move from its measured value to the target
+  // branch. Shape-preserving interpolation keeps that direction at send rate.
+  const auto& goal = task.stages.front();
+  const double distance = (goal.position - kin.fk_pos(task.q, task.frame)).norm();
+  const int intervals = std::max(8, static_cast<int>(std::ceil(distance / 0.012)));
+  JointCurve curve;
+  curve.reserve(intervals + 1);
+  for (int i = 0; i <= intervals; ++i) {
+    curve.push_back(task.q + (static_cast<double>(i) / intervals) * (endpoint - task.q));
+  }
+  MotionTask fixed = task;
+  fixed.waist_locked = true;
+  StageBoundary end;
+  end.sample_index = curve.size() - 1;
+  end.stage_id = goal.stage_id;
+  end.stop_required = true;
+  end.position_tol_m = goal.position_tol_m;
+  end.orientation_tol_rad = goal.orientation_tol_rad;
+  end.has_orientation = goal.has_orientation;
+  const double elapsed_ms = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - start).count();
+  const double budget = deadline_ms < 0.0 ? -1.0 : std::max(0.0, deadline_ms - elapsed_ms);
+  // The certificate checks these control points and the actual send samples.
+  result = time_and_certify_joint_path(
+      kin, guards, fixed, policy, weights, curve, {end}, collision, budget,
+      TimeLawProfile::LinearJointStop);
+  if (result.ok) {
+    result.candidate_digest = "endpoint_posture=fixed_waist";
+    result.package.quality_report = result.candidate_digest;
+  }
+  return result;
+}
+
 FastPlanResult plan_grasp_posture(const Kinematics& kin, const WholeBodyGuards& guards,
                                  const MotionTask& task,
                                  const MotionConstraintPolicy& policy,
@@ -1108,17 +1161,63 @@ FastPlanResult plan_single_squat_approach(
   result.reason = "single_approach_no_pose";
   const auto& goal = task.stages.front();
   const double body_z0 = kin.fk_pos(task.q, "Body_Link").z();
-  const double distance = (goal.position - kin.fk_pos(task.q, task.frame)).norm();
+  const auto start_pose = kin.fk(task.q, task.frame);
+  const Vec3 hand_delta = goal.position - start_pose.col(3).head<3>();
+  const double distance = hand_delta.norm();
   // Leave room in the 15 s cycle for the two short movements and planning.
   // This is a preference: keep a certified plan as fallback.
   constexpr double kApproachTimeTargetS = 9.5;
   double best_coarse_duration_s = 0.0;
   const Vec18 speed_limits = policy.dq_max.cwiseMax(1e-6);
-  for (double offset : {0.0, -4.0, -8.0, -12.0, -16.0, -20.0, -24.0,
-                         4.0, 8.0, 12.0, 16.0, 20.0}) {
-    if (budget_left() <= 0.0) break;
-    const auto poses = search_single_approach_poses(
+  const bool rising = hand_delta.z() > 0.08;
+  const bool reorienting = rising && goal.has_orientation &&
+      ori_error_xyzw(goal.quat, rot_to_quat_xyzw(start_pose.block<3, 3>(0, 0)))
+          .norm() > goal.orientation_tol_rad;
+  const int arm = task.left ? kSliceLeft.begin : kSliceRight.begin;
+  const double pitch0 = task.q.head<3>().sum();
+  const double toward_upright = pitch0 >= 0.0 ? -1.0 : 1.0;
+  const double descent_offsets[] = {0.0, -4.0, -8.0, -12.0, -16.0, -20.0, -24.0,
+                                    4.0, 8.0, 12.0, 16.0, 20.0};
+  const double rise_magnitudes[] = {0.0, 4.0, 8.0, 12.0, 16.0, 20.0, 24.0,
+                                    -4.0, -8.0, -12.0, -16.0, -20.0};
+  double offsets[12];
+  for (int i = 0; i < 12; ++i) {
+    offsets[i] = rising ? rise_magnitudes[i] * toward_upright : descent_offsets[i];
+  }
+  const auto sample_poses = [&](double offset) {
+    return search_single_approach_poses(
         kin, task, policy, deg_to_rad(offset), deadline, full_yaw_span);
+  };
+  JointCurve next_poses;
+  bool sampled_next_pitch = false;
+  for (int i = 0; i < 12; ++i) {
+    if (budget_left() <= 0.0) break;
+    auto poses = i == 1 && sampled_next_pitch ? std::move(next_poses)
+                                               : sample_poses(offsets[i]);
+    if (i == 0 && reorienting && !poses.empty()) {
+      const Vec18& first = poses.front();
+      const double j1 = std::abs(first[arm] - task.q[arm]);
+      const double shoulder_pitch = std::abs(first[arm + 1] - task.q[arm + 1]);
+      const double elbow = std::abs(first[arm + 3] - task.q[arm + 3]);
+      if (first[arm + 1] * task.q[arm + 1] > 0.0 &&
+          j1 > std::max(shoulder_pitch, elbow)) {
+        // The unfold reaches the target chiefly by turning the shoulder.
+        // At the next pitch, compare against the other shoulder branch
+        // before committing to this one. Keep the unfold if neither certifies.
+        next_poses = sample_poses(offsets[1]);
+        sampled_next_pitch = true;
+        const auto shorter_branch = [&](const Vec18& q) {
+          return q[arm + 1] * task.q[arm + 1] < 0.0 &&
+                 std::abs(q[arm] - task.q[arm]) < j1;
+        };
+        if (std::any_of(next_poses.begin(), next_poses.end(), shorter_branch)) {
+          std::stable_partition(next_poses.begin(), next_poses.end(), shorter_branch);
+          poses.swap(next_poses);
+          std::swap(offsets[0], offsets[1]);
+        }
+      }
+    }
+    const double offset = offsets[i];
     for (const Vec18& end_pose : poses) {
       if (budget_left() <= 0.0) break;
       const int intervals = std::max(8, static_cast<int>(std::ceil(distance / 0.012)));
@@ -1137,6 +1236,9 @@ FastPlanResult plan_single_squat_approach(
           (samples[1] - samples[0]).cwiseAbs().cwiseQuotient(speed_limits).maxCoeff();
       const double travel_time = delta.cwiseAbs().cwiseQuotient(speed_limits).maxCoeff();
       const bool uneven_progress = chord_time > 1.25 * travel_time;
+      // A rise ranks by the certified duration. Skip a candidate whose joint
+      // travel cannot beat the plan already in hand.
+      if (rising && result.ok && travel_time >= best_coarse_duration_s) continue;
       StageBoundary end;
       end.sample_index = samples.size() - 1;
       end.stage_id = goal.stage_id;
@@ -1168,10 +1270,16 @@ FastPlanResult plan_single_squat_approach(
         if (!result.ok) result.reason = plan.reason;
         continue;
       }
-      if (!result.ok || coarse_duration_s < best_coarse_duration_s) {
-        best_coarse_duration_s = coarse_duration_s;
-        plan.candidate_digest = offset == 0.0 ? "single_approach=z_fold"
-                                              : "single_approach=z_fold_and_pitch";
+      const double rank_s = rising ? plan.duration_s : coarse_duration_s;
+      if (!result.ok || rank_s < best_coarse_duration_s) {
+        best_coarse_duration_s = rank_s;
+        if (rising) {
+          plan.candidate_digest = offset == 0.0 ? "single_approach=z_unfold"
+                                                : "single_approach=z_unfold_and_pitch";
+        } else {
+          plan.candidate_digest = offset == 0.0 ? "single_approach=z_fold"
+                                                : "single_approach=z_fold_and_pitch";
+        }
         if (full_yaw_span) plan.candidate_digest += " yaw_to_target=1";
         plan.package.quality_report = plan.candidate_digest;
         result = std::move(plan);
@@ -1455,14 +1563,22 @@ FastPlanResult plan_two_stage_prep_lin(
     };
     const bool vertical_grasp = is_vertical_prep_lin_grasp(planned);
     if (vertical_grasp) {
-      // Favor less motion relative to the available joint speeds. Certify
-      // each candidate as soon as it is refined, while there is time left.
+      // Keep the shoulder direction of the shortest coarse left-grasp
+      // candidate. Rank nearby postures in that direction by joint speed.
+      const int arm = planned.left ? kSliceLeft.begin : kSliceRight.begin;
+      const double preferred_turn = seam.options.front().q_prep[arm] - planned.q[arm];
+      const auto different_turn = [&](const SeamOption& opt) {
+        return (opt.q_prep[arm] - planned.q[arm]) * preferred_turn < 0.0;
+      };
       const Vec18 speed = policy.dq_max.cwiseMax(1e-6);
       auto approach = [&](const SeamOption& opt) {
         return (opt.q_prep - planned.q).cwiseQuotient(speed).squaredNorm();
       };
       std::stable_sort(seam.options.begin(), seam.options.end(),
                        [&](const SeamOption& a, const SeamOption& b) {
+                         if (planned.left && different_turn(a) != different_turn(b)) {
+                           return !different_turn(a);
+                         }
                          return approach(a) < approach(b);
                        });
     }

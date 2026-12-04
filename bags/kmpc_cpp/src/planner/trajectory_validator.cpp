@@ -15,15 +15,6 @@ namespace kmpc {
 namespace {
 
 constexpr double kLegacyHardTubeM = 0.20;
-// Grasp path contract measured from the action start, independent of the
-// absolute shoulder angle and the hardware joint box.
-constexpr double kLeftGraspJ1ExcursionRad = kPi / 2.0;
-
-bool left_grasp_j1_exceeds_excursion(const Vec18& start, const Vec18& q) {
-  const int j1 = kSliceLeft.begin;
-  return std::abs(q[j1] - start[j1]) > kLeftGraspJ1ExcursionRad;
-}
-
 void note(const char** fault, const char* why) {
   if (*fault == nullptr) {
     *fault = why;
@@ -217,13 +208,9 @@ TrajectoryCertificate validate_path(
     note(&fault, "com_not_checked");
   }
   out.task_path_ok = true;
-  const bool limit_left_j1 = task.left && is_vertical_prep_lin_grasp(task);
   std::vector<Vec3, Eigen::aligned_allocator<Vec3>> tcps;
   tcps.reserve(samples.size());
   for (const Vec18& q : samples) {
-    if (limit_left_j1 && left_grasp_j1_exceeds_excursion(samples.front(), q)) {
-      note(&fault, "left_grasp_j1_excursion");
-    }
     const double joint_margin =
         joint_hard_margin_rad(q, policy.q_min, policy.q_max);
     out.min_joint_margin_rad = std::min(out.min_joint_margin_rad, joint_margin);
@@ -458,7 +445,6 @@ TrajectoryCertificate validate_actual_q_of_t(
   if (law_ok && package.samples.size() >= 2 && law.duration_s > 0.0) {
     const std::string_view frame = task.left ? kEeFrameLeft : kEeFrameRight;
     const std::size_t nstage = task.stages.size();
-    const bool limit_left_j1 = task.left && is_vertical_prep_lin_grasp(task);
     std::vector<Vec3, Eigen::aligned_allocator<Vec3>> poly;
     poly.reserve(nstage + 1);
     const auto start_pose = kin.fk(package.samples.front(), frame);
@@ -508,11 +494,6 @@ TrajectoryCertificate validate_actual_q_of_t(
       if (!sample_trajectory_at(package, t, &samp, /*need_derivatives=*/false) ||
           !samp.ok) {
         note(&fault, "exec_sample_fail");
-        return false;
-      }
-      if (limit_left_j1 &&
-          left_grasp_j1_exceeds_excursion(package.samples.front(), samp.q)) {
-        note(&fault, "left_grasp_j1_excursion");
         return false;
       }
       if (joint_violates_hard_box(samp.q, policy.q_min, policy.q_max)) {

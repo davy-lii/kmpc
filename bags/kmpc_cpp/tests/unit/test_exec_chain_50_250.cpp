@@ -1759,6 +1759,66 @@ TEST(R53Execution, TimeLawIsMonotoneAndAccelerationMatchesAtKnotsAndStop) {
   }
 }
 
+TEST(R53Execution, LinearJointStopUsesBoundedShortestRamps) {
+  constexpr int joint = 11;
+  struct Move {
+    double distance;
+    double acceleration_limit;
+  };
+  // Cover triangular and accel-limited ramps, each with and without cruise.
+  const Move moves[] = {{0.02, 5.0}, {1.0, 5.0}, {0.15, 1.4}, {1.0, 1.4}};
+  for (const auto& move : moves) {
+    SCOPED_TRACE(move.distance);
+    SCOPED_TRACE(move.acceleration_limit);
+    auto pkg = make_hold_package(home_q(), 9);
+    pkg.samples.clear();
+    for (int i = 0; i <= 12; ++i) {
+      auto q = home_q();
+      q[joint] += move.distance * i / 12.0;
+      pkg.samples.push_back(q);
+    }
+    const auto config = kmpc::Config::load(cfg("joint_limits.yaml"), cfg("kmpc_params.yaml"));
+    auto policy = kmpc::policy_from_config(config, 0.6);
+    policy.ddq_max[joint] = move.acceleration_limit;
+    policy.dddq_max[joint] = 20.0;
+    policy.a_max_calibrated = true;
+    policy.j_max_calibrated = true;
+    kmpc::StageBoundary end;
+    end.sample_index = pkg.samples.size() - 1;
+    end.stop_required = true;
+    pkg.stage_boundaries = {end};
+    const kmpc::TimeParameterizer timer;
+    const auto base = timer.compute(pkg.samples, policy, pkg.stage_boundaries);
+    ASSERT_TRUE(base.ok) << base.reason;
+    pkg.time_law = timer.compute(
+        pkg.samples, policy, pkg.stage_boundaries, nullptr, nullptr, nullptr,
+        nullptr, 1.0, {}, kmpc::TimeLawProfile::LinearJointStop);
+    const auto& law = pkg.time_law;
+    ASSERT_TRUE(law.ok) << law.reason;
+    EXPECT_LT(law.duration_s, base.duration_s);
+    EXPECT_DOUBLE_EQ(law.ds_dt.front(), 0.0);
+    EXPECT_DOUBLE_EQ(law.ds_dt.back(), 0.0);
+    EXPECT_DOUBLE_EQ(law.d2s_dt2.front(), 0.0);
+    EXPECT_DOUBLE_EQ(law.d2s_dt2.back(), 0.0);
+    for (std::size_t i = 1; i < law.s.size(); ++i) {
+      EXPECT_GT(law.s[i], law.s[i - 1]);
+      EXPECT_GT(law.t_s[i], law.t_s[i - 1]);
+      const double jerk = move.distance * (law.d2s_dt2[i] - law.d2s_dt2[i - 1]) /
+                          (law.t_s[i] - law.t_s[i - 1]);
+      EXPECT_LE(std::abs(jerk), policy.dddq_max[joint] + 1e-9);
+      EXPECT_LE(move.distance * std::abs(law.d2s_dt2[i]), policy.ddq_max[joint] + 1e-9);
+    }
+    double previous = 0.0;
+    for (const auto& probe : kmpc::trajectory_send_probe_grid(pkg)) {
+      kmpc::TrajectoryTimeSample sample;
+      ASSERT_TRUE(kmpc::sample_trajectory_at(pkg, probe.curve_s, &sample, false));
+      EXPECT_GE(sample.s + 1e-12, previous);
+      previous = sample.s;
+    }
+    EXPECT_NEAR(previous, 1.0, 1e-12);
+  }
+}
+
 TEST(R53Execution, SmoothRetreatHasOneRampAtEachEndOfTheSameJointPath) {
   for (int knot_count : {4, 12}) {
     SCOPED_TRACE(knot_count);

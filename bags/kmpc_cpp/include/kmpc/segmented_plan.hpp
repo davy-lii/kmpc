@@ -24,6 +24,11 @@ FastPlanResult plan_two_stage_prep_lin(
 
 // Endpoint posture for one high grasp approach or short descent. The joint
 // path may arc. It does not add a Cartesian line or per-sample orientation IK.
+FastPlanResult plan_fixed_waist_endpoint(
+    const Kinematics& kin, const WholeBodyGuards& guards, const MotionTask& task,
+    const MotionConstraintPolicy& policy, const TrajectoryCostWeights& weights,
+    double deadline_ms, const CollisionSpec* collision);
+
 FastPlanResult plan_grasp_posture(const Kinematics& kin, const WholeBodyGuards& guards,
                                  const MotionTask& task,
                                  const MotionConstraintPolicy& policy,

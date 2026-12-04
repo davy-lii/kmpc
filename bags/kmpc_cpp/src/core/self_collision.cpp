@@ -155,8 +155,7 @@ void SelfCollision::add_wrist(const Vec18& q, double /*dt*/, Sense& sensed) cons
   for (int arm = 0; arm < 2; ++arm) {
     const double q6 = q[j6_of[arm]];
     const double q7 = q[j7_of[arm]];
-    const double lim = w.q7_max - w.k * std::abs(q6);
-    const double slack = lim - std::abs(q7);
+    const double slack = w.slack_rad(q6, q7);
     // 角度余量只进手腕命中。不得写进米制胶囊净距，否则大余量会盖掉贴身间隙。
     if (!(slack < w.d_influence)) {
       continue;

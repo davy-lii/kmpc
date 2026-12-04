@@ -1367,7 +1367,6 @@ class V2Solver {
     }
     cand->time_ok = true;
 
-    const double t_cert0 = elapsed_ms();
     TrajectoryPackage pkg_probe;
     pkg_probe.generation = task_.generation;
     pkg_probe.start_q = q0_;
@@ -1375,9 +1374,65 @@ class V2Solver {
     pkg_probe.time_law = law;
     pkg_probe.stage_boundaries = boundaries;
     pkg_probe.left = left_;
-    cert = validate_actual_q_of_t(pkg_probe, task_, execution_policy_, kin_,
-                                  guards_, collision_, deadline);
-    cand->cert_ms = elapsed_ms() - t_cert0;
+    const auto certify = [&](const TrajectoryPackage& candidate) {
+      const double start = elapsed_ms();
+      auto result = validate_actual_q_of_t(
+          candidate, task_, execution_policy_, kin_, guards_, collision_, deadline);
+      cand->cert_ms += elapsed_ms() - start;
+      return result;
+    };
+    const double t_cert0 = elapsed_ms();
+
+    // Very short LIN moves can be slowed by changes in joint-curve slope at
+    // the densified nodes. Refine the geometry before certifying execution,
+    // preserving the start, stop, and the same short-descent time-law limits.
+    if (small_yaw_descent_ && law.scale_iters > 0 && samples.size() > 2 &&
+        boundaries.size() == 1 && boundaries.front().sample_index == samples.size() - 1 &&
+        !deadline_hit()) {
+      const double refine_start = elapsed_ms();
+      constexpr int kDescentGeometryPasses = 12;
+      TrajectoryPackage refined = pkg_probe;
+      JointCurve previous = samples;
+      for (int pass = 0; pass < kDescentGeometryPasses; ++pass) {
+        for (std::size_t i = 1; i + 1 < samples.size(); ++i) {
+          refined.samples[i] =
+              0.25 * previous[i - 1] + 0.50 * previous[i] + 0.25 * previous[i + 1];
+        }
+        previous.swap(refined.samples);
+      }
+      refined.samples.swap(previous);
+      const auto shape =
+          check_z_squat_shape(task_, refined, kin_, boundaries.front().sample_index);
+      const double refine_ms = elapsed_ms() - refine_start;
+      cand->densify_ms += refine_ms;
+      densify_ms_ += refine_ms;
+      if (shape.ok) {
+        const double t_refine_law = elapsed_ms();
+        refined.time_law = parameterizer.compute(
+            refined.samples, execution_policy_, boundaries, &kin_, collision_,
+            nullptr, deadline, 1.0, frame_, profile);
+        const double refine_law_ms = elapsed_ms() - t_refine_law;
+        cand->time_ms += refine_law_ms;
+        time_law_ms_ += refine_law_ms;
+        // Both time laws report the limits on the same send grid.
+        if (refined.time_law.ok && refined.time_law.duration_s < law.duration_s &&
+            refined.time_law.max_acc_ratio <= law.max_acc_ratio &&
+            refined.time_law.max_jerk_ratio <= law.max_jerk_ratio) {
+          auto refined_cert = certify(refined);
+          if (refined_cert.passed) {
+            samples = refined.samples;
+            law = refined.time_law;
+            pkg_probe = std::move(refined);
+            cert = std::move(refined_cert);
+            cand->fold_den = measure_fold_ruler(samples, left_);
+            digest << " short_descent_geometry=refined";
+          }
+        }
+      }
+    }
+    if (!cert.passed) {
+      cert = certify(pkg_probe);
+    }
     certify_ms_ += elapsed_ms() - t_cert0;
     if (!cert.passed) {
       cand->fail_stage = "certify";
@@ -5077,6 +5132,19 @@ FastPlanResult FastTrajectoryOptimizer::plan(
     auto& goal = resolved.stages.front();
     goal.geometry = TaskGeometry::Lin;
     FastPlanResult result;
+    bool shoulder_rise = false;
+    const auto remaining_ms = [&] {
+      const double spent = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - start).count();
+      return deadline_ms < 0.0 ? -1.0 : std::max(0.0, deadline_ms - spent);
+    };
+    const auto finish = [&](FastPlanResult planned) {
+      planned.task_digest = motion_task_digest(task);
+      if (planned.ok) planned.package.task_digest = planned.task_digest;
+      planned.total_ms = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - start).count();
+      return planned;
+    };
     if (guards_ != nullptr && state.fresh && state.q.allFinite() &&
         !task.frame.empty() && !task.waist_locked && goal.has_orientation &&
         goal.stop == StageStop::StopRequired && !goal.wait_for_external_ack &&
@@ -5107,46 +5175,12 @@ FastPlanResult FastTrajectoryOptimizer::plan(
         goal.geometry = TaskGeometry::Ptp;
         const double budget = deadline_ms < 0.0 ? 250.0
                                                  : std::min(250.0, deadline_ms);
-        result = plan_grasp_posture(kin_, *guards_, resolved, policy, weights,
-                                    high_descent, budget, collision_);
-        result.task_digest = motion_task_digest(task);
-        if (result.ok) result.package.task_digest = result.task_digest;
-        result.total_ms = std::chrono::duration<double, std::milli>(
-                              std::chrono::steady_clock::now() - start).count();
-        return result;
+        return finish(plan_grasp_posture(kin_, *guards_, resolved, policy, weights,
+                                         high_descent, budget, collision_));
       }
-      // A waypoint names the endpoint and the stop. A drop past 250 mm is
-      // not an insertion corridor, so it is not a line. Plan one Z-squat
-      // posture and one joint path. A failed posture is the result; do not
-      // reopen a Cartesian line and its waist-share gate.
-      if (delta.norm() <= kReachLimitM && delta.z() < -0.25) {
-        goal.geometry = TaskGeometry::Ptp;
-        const double budget = deadline_ms < 0.0 ? 1000.0 : deadline_ms;
-        // A target on the other side of the body is one turn plus one squat.
-        // Searching the ordinary 20° yaw box first cannot put the shoulder
-        // within arm reach, and it spends the planning budget.
-        const bool cross_body = task.left ? goal.position.y() < -0.05
-                                          : goal.position.y() > 0.05;
-        if (!cross_body) {
-          result = plan_single_squat_approach(kin_, *guards_, resolved, policy,
-                                             weights, budget, collision_);
-        } else {
-          MotionConstraintPolicy reach = policy;
-          constexpr double kReachYawRad = 90.0 * kPi / 180.0;
-          reach.yaw_abs_max_rad = std::max(reach.yaw_abs_max_rad, kReachYawRad);
-          reach.yaw_limited = true;
-          result = plan_single_squat_approach(kin_, *guards_, resolved, reach,
-                                             weights, budget, collision_, true);
-        }
-        result.task_digest = motion_task_digest(task);
-        if (result.ok) result.package.task_digest = result.task_digest;
-        result.total_ms = std::chrono::duration<double, std::milli>(
-                              std::chrono::steady_clock::now() - start).count();
-        return result;
-      }
-      if (delta.z() < 0.0 && lin_is_short_vertical(tcp, goal) &&
-                 lin_holds_tool_orientation(
-                     tcp, rot_to_quat_xyzw(pose.block<3, 3>(0, 0)), goal)) {
+      const Vec4 start_quat = rot_to_quat_xyzw(pose.block<3, 3>(0, 0));
+      const bool aligned_translation = lin_holds_tool_orientation(tcp, start_quat, goal);
+      if (delta.z() < 0.0 && aligned_translation && lin_is_short_vertical(tcp, goal)) {
         // For a short aligned descent, let the sagittal waist and arm
         // handle the height first. The regular LIN can still be tried.
         constexpr double kShortDescentYaw = 10.0 * kPi / 180.0;
@@ -5154,14 +5188,65 @@ FastPlanResult FastTrajectoryOptimizer::plan(
         result = plan_monolithic_with_yaw_search(
             resolved, state, policy, weights, budget, kShortDescentYaw);
         if (result.ok) result.candidate_digest += " | short_descent_small_yaw=1";
+      } else if (!aligned_translation && delta.norm() <= kReachLimitM) {
+        const bool descent = delta.z() < -goal.position_tol_m;
+        // A diagonal reach can be steeper than 45 degrees and still name
+        // only an endpoint. Keep the same 5% lateral tolerance as a lift.
+        const bool rising_approach = delta.z() > goal.position_tol_m &&
+            xy > std::max(goal.position_tol_m, 0.05 * delta.z()) &&
+            ori_error_xyzw(goal.quat, start_quat).norm() >
+                goal.orientation_tol_rad;
+        if (descent || rising_approach) {
+          goal.geometry = TaskGeometry::Ptp;
+          if (task.frame == (task.left ? kEeFrameLeft : kEeFrameRight)) {
+            const double remaining = remaining_ms();
+            const double budget = remaining < 0.0 ? 250.0 : std::min(250.0, remaining);
+            result = plan_fixed_waist_endpoint(kin_, *guards_, resolved, policy,
+                                               weights, budget, collision_);
+            if (result.ok) return finish(std::move(result));
+          }
+          if (descent) {
+            // A stationary shoulder cannot serve this endpoint with a
+            // certified arm path. Start the waist and arm on one Z-squat
+            // path from the measured posture.
+            MotionConstraintPolicy reach = policy;
+            const bool cross_body = task.left ? goal.position.y() < -0.05
+                                              : goal.position.y() > 0.05;
+            if (cross_body) {
+              constexpr double kReachYawRad = 90.0 * kPi / 180.0;
+              reach.yaw_abs_max_rad = std::max(reach.yaw_abs_max_rad, kReachYawRad);
+              reach.yaw_limited = true;
+            }
+            const double remaining = remaining_ms();
+            const double budget = remaining < 0.0 ? 1000.0 : remaining;
+            return finish(plan_single_squat_approach(
+                kin_, *guards_, resolved, reach, weights, budget, collision_, cross_body));
+          }
+          if (rising_approach &&
+              task.frame == (task.left ? kEeFrameLeft : kEeFrameRight)) {
+            // The measured shoulder cannot hold a certified endpoint. Unfold
+            // with the arm from the start instead of a level line.
+            const double remaining = remaining_ms();
+            const double budget = remaining < 0.0 ? 1000.0 : remaining;
+            result = plan_single_squat_approach(
+                kin_, *guards_, resolved, policy, weights, budget, collision_, false);
+            // A level line ignores this rise. Keep the unfold result either way.
+            return finish(std::move(result));
+          }
+        }
       }
+      shoulder_rise =
+          delta.z() > goal.position_tol_m && delta.norm() <= kReachLimitM &&
+          task.frame == (task.left ? kEeFrameLeft : kEeFrameRight);
     }
     if (!result.ok) {
       goal.geometry = TaskGeometry::Lin;
-      const double used = std::chrono::duration<double, std::milli>(
-                              std::chrono::steady_clock::now() - start).count();
-      const double remaining = deadline_ms < 0.0 ? -1.0
-                                                 : std::max(0.0, deadline_ms - used);
+      double remaining = remaining_ms();
+      // The line already returns its certified rises well inside this attempt.
+      // A rise it cannot certify must not spend the whole cycle before the
+      // shoulder decision. The bound is that attempt, not a height cutoff.
+      constexpr double kLineAttemptMs = 160.0;
+      if (shoulder_rise && remaining > kLineAttemptMs) remaining = kLineAttemptMs;
       if (remaining == 0.0) {
         // A zero-budget LIN cannot plan. Keep the measured failure diagnostics.
         result.reason = "deadline";
@@ -5169,12 +5254,22 @@ FastPlanResult FastTrajectoryOptimizer::plan(
       } else {
         result = plan(resolved, state, policy, weights, remaining);
       }
+      if (!result.ok && shoulder_rise) {
+        goal.geometry = TaskGeometry::Ptp;
+        const double fixed_budget = remaining_ms() < 0.0
+                                        ? 250.0
+                                        : std::min(250.0, remaining_ms());
+        result = plan_fixed_waist_endpoint(kin_, *guards_, resolved, policy,
+                                           weights, fixed_budget, collision_);
+        if (!result.ok) {
+          const double rise_budget = remaining_ms() < 0.0 ? 1000.0 : remaining_ms();
+          result = plan_single_squat_approach(
+              kin_, *guards_, resolved, policy, weights, rise_budget, collision_,
+              false);
+        }
+      }
     }
-    result.task_digest = motion_task_digest(task);
-    if (result.ok) result.package.task_digest = result.task_digest;
-    result.total_ms = std::chrono::duration<double, std::milli>(
-                          std::chrono::steady_clock::now() - start).count();
-    return result;
+    return finish(std::move(result));
   }
   // A single-point legacy LIN may repeat a TIP the arm already reached.
   // Use a certified hold so the existing adoption and arrival checks still

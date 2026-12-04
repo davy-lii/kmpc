@@ -22,6 +22,7 @@ enum class TimeLawProfile {
   SmoothLinearStops,
   JointRateEnvelope,
   ShortDescent,
+  LinearJointStop,
 };
 
 class TimeParameterizer {
@@ -36,6 +37,7 @@ class TimeParameterizer {
   // JointRateEnvelope follows local caps when a single approach has a
   // steep early waist fold and a gentler remainder.
   // ShortDescent uses local caps and the unamplified software jerk estimate.
+  // LinearJointStop uses a bounded S-curve for uniformly sampled joint lines.
   // When kin and ee_frame are set, each stage's index-rate cap also tracks
   // that stage's median TCP speed at the joint-rate cap so a high-gain knot cannot
   // make a TCP spike. Scales by measured Hermite@250Hz over-limit ratios

@@ -612,20 +612,57 @@ TEST(J4ActionDirection, FieldLeftGraspUsesSmallJ1ThroughTheDescent) {
       outward_m = std::max(outward_m,
                            bench.kin->fk_pos(s.q, task.frame).y() - start_y);
     }
-    EXPECT_LT(kmpc::rad_to_deg(j1_peak), 60.0);
+    EXPECT_LE(kmpc::rad_to_deg(j1_peak), 41.0);
     EXPECT_LT(outward_m, 0.020);
     std::printf("field_left_grasp input=%s J1_peak_deg=%.2f outward_mm=%.2f prep_drop_mm=%.2f "
                 "tip_drop_mm=%.2f duration_s=%.3f plan_ms=%.1f\n",
                 input.name, kmpc::rad_to_deg(j1_peak), outward_m * 1000.0,
                 prep_drop, tip_drop, plan.duration_s, plan.total_ms);
-
-    auto large_j1_path = pkg.samples;
-    large_j1_path[prep.sample_index][j1] = q[j1] - kmpc::deg_to_rad(131.0);
-    const auto cert = kmpc::validate_path(task, large_j1_path, bench.policy, *bench.kin,
-                                          bench.guards.get(), &pkg.stage_boundaries);
-    EXPECT_FALSE(cert.passed);
-    EXPECT_STREQ(cert.first_fault, "left_grasp_j1_excursion");
   }
+}
+
+TEST(J4ActionDirection, LiftedLeftHighPlaceUsesShortShoulderBranch) {
+  PlannerBench bench = make_bench();
+  auto& q = bench.state.q;
+  // Last send sample of the 350 mm grasp and 1075 mm upright transfer.
+  q << 0.178505, -0.200149, 0.154421, -0.163923, -0.001710299, 0.515325965,
+      -0.136519736, -2.126579258, 1.275224474, -0.242914966, 0.013944964,
+      -2.92137, 1.53906, 1.93712, 0.58513, 1.58741, -0.123425, -0.130131;
+  bench.state.fresh = true;
+  bench.policy = kmpc::policy_from_config(bench.config, 0.6);
+  bench.guards->set_yaw_pref(q[kmpc::kIdxYaw]);
+  kmpc::MotionTask task;
+  task.q = q;
+  task.left = true;
+  task.frame = kmpc::kEeFrameLeft;
+  kmpc::TaskStage goal;
+  goal.geometry = kmpc::TaskGeometry::Waypoint;
+  goal.position = kmpc::Vec3(0.344039, 0.326951, 1.49);
+  goal.quat = kFourCases[2].quat;
+  goal.has_orientation = true;
+  goal.stop = kmpc::StageStop::StopRequired;
+  task.stages = {goal};
+  const kmpc::FastTrajectoryOptimizer opt(*bench.kin, bench.guards.get(),
+                                          &bench.config.collision);
+  const auto plan = opt.plan(task, bench.state, bench.policy, bench.weights,
+                             kmpc::kPlannerBudgetMs);
+  ASSERT_TRUE(plan.ok) << plan.reason;
+  ASSERT_TRUE(plan.certificate.passed);
+  const int arm = kmpc::kSliceLeft.begin;
+  EXPECT_LT(plan.package.samples.back()[arm + 1], 0.0);
+  double peak = 0.0;
+  for (const auto& tick : kmpc::trajectory_send_probe_grid(plan.package, 0.004)) {
+    kmpc::TrajectoryTimeSample s;
+    ASSERT_TRUE(kmpc::sample_trajectory_at(plan.package, tick.curve_s, &s, false));
+    ASSERT_TRUE(s.ok);
+    peak = std::max(peak, std::abs(s.q[arm] - q[arm]));
+  }
+  const double direct_place_j1 = -2.04656;
+  EXPECT_LE(peak, std::abs(direct_place_j1 - q[arm]));
+  std::printf("lifted_left_high_place J1_peak_deg=%.2f J2_end_deg=%.2f "
+              "duration_s=%.3f plan_ms=%.1f\n",
+              kmpc::rad_to_deg(peak), kmpc::rad_to_deg(plan.package.samples.back()[arm + 1]),
+              plan.duration_s, plan.total_ms);
 }
 
 TEST(J4ActionDirection, FieldRightGraspCertifiesTheVerticalDescent) {

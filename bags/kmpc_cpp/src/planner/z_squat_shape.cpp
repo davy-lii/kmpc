@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <sstream>
 #include <vector>
 
@@ -815,6 +816,57 @@ bool solve_directed_chain(const Kinematics& kin, const MotionTask& task,
 
 }  // namespace
 
+bool solve_fixed_waist_endpoint(const Kinematics& kin, const MotionTask& task,
+                                const MotionConstraintPolicy& policy, Vec18* endpoint,
+                                const WristFoldSpec* wrist_limit) {
+  const auto& goal = task.stages.front();
+  // The native flange is at the wrist centre. The sum of the upper-arm
+  // and forearm lengths bounds reach at the measured shoulder from above.
+  // Save a position tolerance of extension reserve before attempting IK.
+  const Vec3 shoulder = kin.fk_pos(task.q, task.left ? "LeftArm_Z_Link1" : "RightArm_Z_Link1");
+  const Vec3 elbow = kin.fk_pos(task.q, task.left ? "LeftArm_Z_Link4" : "RightArm_Z_Link4");
+  const Vec3 wrist = kin.fk_pos(task.q, task.frame);
+  const double reach = (elbow - shoulder).norm() + (wrist - elbow).norm();
+  if ((goal.position - shoulder).norm() + goal.position_tol_m > reach) return false;
+
+  Vec18 lo;
+  Vec18 hi;
+  joint_effective_recovery_limits(task.q, policy, lo, hi);
+  const int arm = task.left ? kSliceLeft.begin : kSliceRight.begin;
+  std::vector<int> joints;
+  for (int j = 0; j < kNArm; ++j) joints.push_back(arm + j);
+  const double pitch = task.q.head<3>().sum();
+  const double yaw = task.q[kIdxYaw];
+  const auto solve = [&](Vec18 q) {
+    if (!ik_tcp_arm(kin, task.frame, &q, goal.position, goal.quat, joints,
+                    lo, hi, kIdxYaw, arm + 3, 0, 2, yaw, task.q[arm + 3], 65,
+                    nullptr, nullptr, false, pitch, std::abs(pitch), &task.q,
+                    nullptr, goal.position_tol_m, -1, -1, 0.0, 0.0)) {
+      return false;
+    }
+    const auto pose = kin.fk(q, task.frame);
+    if (ori_error_xyzw(goal.quat, rot_to_quat_xyzw(pose.block<3, 3>(0, 0))).norm() >
+        goal.orientation_tol_rad) {
+      return false;
+    }
+    *endpoint = q;
+    return true;
+  };
+  if (!solve(task.q)) return false;
+  const auto wrist_clear = [&] {
+    return wrist_limit == nullptr || !wrist_limit->enable ||
+           wrist_limit->slack_rad((*endpoint)[arm + 5], (*endpoint)[arm + 6]) >= 0.0;
+  };
+  if (wrist_clear()) return true;
+
+  // Seed the shoulder from the nearby side of its work box to look for a
+  // different elbow/wrist branch. The executed path still starts at task.q.
+  Vec18 shoulder_seed = task.q;
+  shoulder_seed[arm] = task.q[arm] - lo[arm] <= hi[arm] - task.q[arm]
+      ? lo[arm] : hi[arm];
+  return solve(shoulder_seed) && wrist_clear();
+}
+
 JointCurve search_grasp_postures(const Kinematics& kin, const MotionTask& task,
                                 const MotionConstraintPolicy& policy,
                                 bool vertical, double yaw,
@@ -856,9 +908,11 @@ JointCurve search_grasp_postures(const Kinematics& kin, const MotionTask& task,
                     nullptr, target.position_tol_m, -1, -1, 0.0, 0.0)) {
       continue;
     }
-    if (std::abs(q[arm] - task.q[arm]) > kPi / 2.0) continue;
     poses.push_back(q);
   }
+  std::stable_sort(poses.begin(), poses.end(), [&](const Vec18& a, const Vec18& b) {
+    return std::abs(a[arm] - task.q[arm]) < std::abs(b[arm] - task.q[arm]);
+  });
   return poses;
 }
 
@@ -868,7 +922,13 @@ JointCurve search_single_approach_poses(
     const std::chrono::steady_clock::time_point& deadline, bool full_yaw_span) {
   JointCurve poses;
   const auto& target = task.stages.front();
-  const double tcp_drop = kin.fk_pos(task.q, task.frame).z() - target.position.z();
+  const auto start_pose = kin.fk(task.q, task.frame);
+  const double tcp_drop = start_pose(2, 3) - target.position.z();
+  // Negative drop is a rise. Unfold the measured Z instead of folding further.
+  const bool rising = tcp_drop < -0.08;
+  const bool reorienting = rising && task.left && target.has_orientation &&
+      ori_error_xyzw(target.quat, rot_to_quat_xyzw(start_pose.block<3, 3>(0, 0)))
+          .norm() > target.orientation_tol_rad;
   const double body_z0 = kin.fk_pos(task.q, "Body_Link").z();
   const double pitch0 = task.q.head<3>().sum();
   const double pitch_lim = pitch_envelope_rad(pitch0, -tcp_drop, policy);
@@ -877,8 +937,9 @@ JointCurve search_single_approach_poses(
   Vec18 hi;
   joint_effective_recovery_limits(task.q, policy, lo, hi);
   const int sign = fold_sign_from_geometry(kin, task.q, lo, hi);
-  const double amax = sign > 0 ? hi[0] - task.q[0] : task.q[0] - lo[0];
-  const double bmax = sign > 0 ? task.q[1] - lo[1] : hi[1] - task.q[1];
+  const int move_sign = rising ? -sign : sign;
+  const double amax = move_sign > 0 ? hi[0] - task.q[0] : task.q[0] - lo[0];
+  const double bmax = move_sign > 0 ? task.q[1] - lo[1] : hi[1] - task.q[1];
   const int arm = task.left ? kSliceLeft.begin : kSliceRight.begin;
   const double yaw0 = task.q[kIdxYaw];
   // Ordinary approaches stay inside two thirds of the task yaw box.
@@ -901,31 +962,51 @@ JointCurve search_single_approach_poses(
   auto arm_and_waist = arm_only;
   arm_and_waist.insert(arm_and_waist.end(), {0, 1});
 
-  const auto solve = [&](Vec18 q, bool tune_waist) {
-    if (std::chrono::steady_clock::now() >= deadline) return false;
-    if (waist_opposition(task.q, q) < kZSquatMinOppRad ||
-        (q.head<3>().array() < lo.head<3>().array()).any() ||
+  // 0: the seed never reached the pose. 1: orientation was rejected. 2: accepted.
+  double best_pos = 1e9;
+  double attempt_pos = 1e9;
+  const auto solve = [&](Vec18 q, bool tune_waist,
+                         bool opposite_shoulder = false) -> int {
+    if (std::chrono::steady_clock::now() >= deadline) return 0;
+    if (waist_opposition(task.q, q) < kZSquatMinOppRad) return 0;
+    if ((q.head<3>().array() < lo.head<3>().array()).any() ||
         (q.head<3>().array() > hi.head<3>().array()).any()) {
-      return false;
+      return 0;
     }
-    q = q.cwiseMax(lo).cwiseMin(hi);
+    Vec18 branch_lo = lo;
+    Vec18 branch_hi = hi;
+    if (opposite_shoulder) {
+      const int shoulder_pitch = arm + 1;
+      if (task.q[shoulder_pitch] > 0.0) {
+        branch_hi[shoulder_pitch] = std::min(branch_hi[shoulder_pitch], 0.0);
+      } else {
+        branch_lo[shoulder_pitch] = std::max(branch_lo[shoulder_pitch], 0.0);
+      }
+      if (branch_lo[shoulder_pitch] > branch_hi[shoulder_pitch]) return 0;
+    }
+    q = q.cwiseMax(branch_lo).cwiseMin(branch_hi);
     const double yaw = q[kIdxYaw];
-    const auto& active = full_yaw_span ? (tune_waist ? arm_and_waist : arm_only)
-                                       : (tune_waist ? waist_arm_joints : joints);
+    const auto& active = (full_yaw_span || opposite_shoulder)
+        ? (tune_waist ? arm_and_waist : arm_only)
+        : (tune_waist ? waist_arm_joints : joints);
+    double pos_error = 1e9;
     const bool hit = ik_tcp_arm(
-        kin, task.frame, &q, target.position, target.quat, active, lo, hi,
-        kIdxYaw, arm + 3, 0, 2, yaw, task.q[arm + 3], 65, nullptr, nullptr,
+        kin, task.frame, &q, target.position, target.quat, active, branch_lo, branch_hi,
+        kIdxYaw, arm + 3, 0, 2, yaw, task.q[arm + 3], 65, &pos_error, nullptr,
         tune_waist, pitch, pitch_lim, &task.q, nullptr, target.position_tol_m,
         arm + 5, -1, 0.0, 0.0);
-    if (!hit) return false;
+    if (rising) {
+      attempt_pos = pos_error;
+      best_pos = std::min(best_pos, attempt_pos);
+    }
+    if (!hit) return 0;
     const auto pose = kin.fk(q, task.frame);
     if (ori_error_xyzw(target.quat, rot_to_quat_xyzw(pose.block<3, 3>(0, 0))).norm() >
-            target.orientation_tol_rad ||
-        std::abs(q[arm] - task.q[arm]) > kPi / 2.0) {
-      return false;
+        target.orientation_tol_rad) {
+      return 1;
     }
     poses.push_back(q);
-    return true;
+    return 2;
   };
   PostureReference ref;
   if (lookup_gate0_posture_reference(task, &ref) && ref.have_arm_seed &&
@@ -949,27 +1030,95 @@ JointCurve search_single_approach_poses(
   const double cross_yaw[] = {0.0, 0.5 * turn_dir, 0.9 * turn_dir, 1.0 * turn_dir};
   const double* yaw_scales = full_yaw_span ? cross_yaw : ordinary_yaw;
   const int n_yaw = full_yaw_span ? 4 : 5;
+  std::array<double, 5> yaw_seeds;
+  int yaw_count = 0;
+  for (int k = 0; k < n_yaw; ++k) {
+    const double yaw = std::clamp(yaw0 + yaw_scales[k] * yaw_span, lo[kIdxYaw], hi[kIdxYaw]);
+    // A rise tunes all yaw samples the same way. At the box edge several
+    // yaw fractions can give the same seed.
+    if (rising && std::find(yaw_seeds.begin(), yaw_seeds.begin() + yaw_count, yaw) !=
+                      yaw_seeds.begin() + yaw_count) continue;
+    yaw_seeds[yaw_count++] = yaw;
+  }
+  bool reached = false;
+  Vec3 previous_waist = Vec3::Constant(std::numeric_limits<double>::infinity());
+  double previous_best = 1e9;
   for (double share : shares) {
     if (std::chrono::steady_clock::now() >= deadline) break;
     const auto waist = pick_fold(
-        kin, task.q, body_z0 - share * tcp_drop, pitch, sign, lo, hi, pitch_lim,
-        0.05, 0.05, amax, bmax, full_yaw_span ? 0.060 : 1.0e9);
-    if (!waist.ok && !(full_yaw_span && waist.a > 0.0)) continue;
-    for (int k = 0; k < n_yaw; ++k) {
+        kin, task.q, body_z0 - share * tcp_drop, pitch, move_sign, lo, hi,
+        pitch_lim, 0.05, 0.05, amax, bmax, full_yaw_span ? 0.060 : 1.0e9);
+    if (!waist.ok && !((rising || full_yaw_span) && waist.a > 0.0)) continue;
+    if (rising && waist.q.head<3>() == previous_waist) {
+      if (poses.empty() && !reached && best_pos > 0.15) break;
+      continue;
+    }
+    previous_waist = waist.q.head<3>();
+    for (int k = 0; k < yaw_count; ++k) {
       Vec18 q = waist.q;
-      q[kIdxYaw] = yaw0 + yaw_scales[k] * yaw_span;
+      q[kIdxYaw] = yaw_seeds[k];
       const bool edge = std::abs(yaw_scales[k]) >= 0.9;
-      if (!solve(q, false) && full_yaw_span && edge) solve(q, true);
+      // J1/J2 can finish a few centimetres the sampled unfold left short.
+      // They cannot change the elbow branch, so a far miss is not tuned twice.
+      int status = solve(q, false);
+      if (status != 2 && (rising || (full_yaw_span && edge)) &&
+          !(rising && status == 0 && attempt_pos > 0.15)) {
+        status = solve(q, true);
+      }
+      if (status == 1) reached = true;
+    }
+    // More body height on the same elbow is only useful while the hand is
+    // still getting closer. A stall beyond 15 cm is the wrong elbow branch.
+    if (rising && poses.empty() && !reached && best_pos > 0.15 &&
+        previous_best - best_pos < 0.01) {
+      break;
+    }
+    previous_best = best_pos;
+  }
+  bool compare_shoulder = false;
+  const bool far_miss = poses.empty() && !reached && best_pos > 0.15;
+  if (rising && std::abs(pitch_delta_rad) < 1e-9 && (far_miss || reorienting)) {
+    const auto waist = pick_fold(
+        kin, task.q, body_z0 - 0.20 * tcp_drop, pitch, move_sign, lo, hi,
+        pitch_lim, 0.05, 0.05, amax, bmax, 1.0e9);
+    if (waist.ok || waist.a > 0.0) {
+      Vec18 q = waist.q;
+      q[arm + 1] = -q[arm + 1];
+      if (far_miss) {
+        if (solve(q, false) == 0) solve(q, true);
+      }
+      // A terminal pose on the measured shoulder branch is also a reason
+      // to search the other branch. Keep its J2 sign throughout the solve.
+      if (reorienting && std::none_of(poses.begin(), poses.end(), [&](const Vec18& p) {
+            return p[arm + 1] * task.q[arm + 1] < 0.0;
+          })) {
+        q[arm + 3] = -q[arm + 3];
+        const std::size_t before = poses.size();
+        for (int k = 0; k < yaw_count; ++k) {
+          q[kIdxYaw] = yaw_seeds[k];
+          solve(q, false, true);
+        }
+        compare_shoulder = poses.size() > before;
+      }
     }
   }
   const Vec18 speed = policy.dq_max.cwiseMax(1e-6);
+  // A descent with excessive shoulder rotation can leave a poor start
+  // for the straight downstroke even when its endpoint passes IK.
+  constexpr double kDescentShoulderTravelCost = 2.5;
+  const double shoulder_cost = rising ? 0.7 : kDescentShoulderTravelCost;
   const auto score = [&](const Vec18& q) {
     const Vec18 travel = (q - task.q).cwiseAbs();
-    return travel.cwiseQuotient(speed).maxCoeff() + 0.7 * travel[arm] +
+    return travel.cwiseQuotient(speed).maxCoeff() + shoulder_cost * travel[arm] +
         2.0 * (travel[kIdxYaw] + travel[arm + 5] + travel[arm + 6]);
   };
   std::stable_sort(poses.begin(), poses.end(),
                    [&](const Vec18& a, const Vec18& b) {
+                     if (compare_shoulder) {
+                       const double da = std::abs(a[arm] - task.q[arm]);
+                       const double db = std::abs(b[arm] - task.q[arm]);
+                       if (da != db) return da < db;
+                     }
                      return score(a) < score(b);
                    });
   return poses;

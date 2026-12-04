@@ -3,6 +3,7 @@
 // yaml 只在 Config 读一次；运行期只读。对照 09-04 数值表与开发方案 §3。
 
 #include <array>
+#include <cmath>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -113,6 +114,10 @@ struct WristFoldSpec {
   double d_influence = 0.15;
   double xi = 1.5;
   double max_sep = 0.01;
+
+  double slack_rad(double q6, double q7) const {
+    return (q7_max - k * std::abs(q6)) - std::abs(q7);
+  }
 };
 
 struct CollisionSpec {

@@ -1008,3 +1008,137 @@ TEST(J4OnDemand, FieldRightLongDescentReachesWithoutALine) {
   EXPECT_GT(j4, 45.0);
   EXPECT_LT(j4, 95.0);
 }
+
+TEST(J4OnDemand, WaypointUsesStationaryShoulderReachRatherThanDropLength) {
+  const std::string config_dir = KMPC_CONFIG_DIR;
+  const auto config = kmpc::Config::load(config_dir + "/joint_limits.yaml",
+                                         config_dir + "/kmpc_params.yaml");
+  const kmpc::Kinematics kin(std::string(KMPC_URDF_DIR) +
+                             "/Light-duty wheeled robot.urdf");
+  const kmpc::WholeBodyGuards guards(config.params, 0.0);
+  const auto policy = kmpc::policy_from_config(config, 0.6);
+  const auto weights = kmpc::load_trajectory_quality_weights(
+      config_dir + "/trajectory_quality.yaml", config.limits.dq_max, nullptr);
+  const kmpc::FastTrajectoryOptimizer planner(kin, &guards, &config.collision);
+  kmpc::RobotState state;
+  state.fresh = true;
+  state.q << 0.69814, -0.87267, -0.17451, -0.02617,
+      -0.00171, 0.51533, -0.13652, -2.12658, -1.27523, -0.24291, 0.01394,
+      -0.00171, 0.51533, 0.13652, -2.12658, 1.27523, -0.24291, 0.01395;
+  kmpc::MotionTask task;
+  task.generation = 1796278035551894975ULL;
+  task.q = state.q;
+  task.left = false;
+  task.frame = kmpc::kEeFrameRight;
+  kmpc::TaskStage goal;
+  goal.geometry = kmpc::TaskGeometry::Waypoint;
+  goal.stop = kmpc::StageStop::StopRequired;
+  goal.has_orientation = true;
+  goal.quat = kmpc::tool_to_flange_quat_xyzw(
+      kmpc::Vec4(-0.785307554, 0.204189333, 0.328536754, 0.483386350));
+
+  const int right = kmpc::kSliceRight.begin;
+  const auto& wrist = config.collision.wrist;
+  const double tcp_z = kin.fk_pos(state.q, task.frame).z();
+  // The field target and two reachable descents straddling the old cutoff.
+  for (const double z : {1.110, tcp_z - 0.249, tcp_z - 0.251}) {
+    SCOPED_TRACE(z);
+    goal.position = kmpc::Vec3(0.428429119, -0.286684478, z);
+    task.stages = {goal};
+    const auto plan = planner.plan(task, state, policy, weights, kmpc::kPlannerBudgetMs);
+    ASSERT_TRUE(plan.ok) << plan.reason;
+    ASSERT_TRUE(plan.certificate.passed);
+    EXPECT_EQ(plan.candidate_digest, "endpoint_posture=fixed_waist");
+    ASSERT_EQ(plan.package.stage_boundaries.size(), 1u);
+    EXPECT_TRUE(plan.package.stage_boundaries.front().stop_required);
+    EXPECT_EQ(plan.package.task_digest, kmpc::motion_task_digest(task));
+    EXPECT_LT(plan.certificate.worst_tcp_endpoint_m, goal.position_tol_m);
+    for (const auto& q : plan.package.samples) {
+      EXPECT_TRUE(q.head<4>().isApprox(state.q.head<4>(), 1e-12));
+      EXPECT_GT(wrist.q7_max - wrist.k * std::abs(q[right + 5]) -
+                    std::abs(q[right + 6]), 0.0);
+    }
+    EXPECT_LT(kmpc::joint_path_foldback_rad(plan.package.samples, right + 5), 1e-6);
+    EXPECT_LT(kmpc::joint_path_foldback_rad(plan.package.samples, right + 6), 1e-6);
+  }
+
+  // Move the field's left short descent a little farther forward, past the
+  // current shoulder's reach. Both waist and arm move in the first chord.
+  state.q << 0.79851, -1.64287, 0.42590, -0.02676,
+      -0.00171, 0.51539, -0.13652, -2.12658, -1.27523, -0.24291, 0.01394,
+      -1.54708, 1.72750, 1.42049, -1.58300, 2.14651, -0.20691, -0.28222;
+  task.generation = 1796278006627335938ULL;
+  task.left = true;
+  task.frame = kmpc::kEeFrameLeft;
+  task.q = state.q;
+  goal.position = kmpc::Vec3(0.511071795, 0.272798503, 0.415);
+  goal.quat = kmpc::tool_to_flange_quat_xyzw(
+      kmpc::Vec4(0.778376915, 0.229195584, -0.312912199, 0.493644324));
+  task.stages = {goal};
+  const auto shoulder = kin.fk_pos(state.q, "LeftArm_Z_Link1");
+  const auto elbow = kin.fk_pos(state.q, "LeftArm_Z_Link4");
+  const auto wrist_center = kin.fk_pos(state.q, task.frame);
+  EXPECT_GT((goal.position - shoulder).norm(),
+            (elbow - shoulder).norm() + (wrist_center - elbow).norm());
+  const auto plan = planner.plan(task, state, policy, weights, kmpc::kPlannerBudgetMs);
+  ASSERT_TRUE(plan.ok) << plan.reason;
+  ASSERT_TRUE(plan.certificate.passed);
+  EXPECT_EQ(plan.candidate_digest, "single_approach=z_fold");
+  ASSERT_GE(plan.package.samples.size(), 2u);
+  const kmpc::Vec18 first_move = plan.package.samples[1] - state.q;
+  EXPECT_LT(first_move[0] * first_move[1], 0.0);
+  EXPECT_GT(first_move.segment<7>(kmpc::kSliceLeft.begin).norm(), 1e-4);
+  EXPECT_LT(plan.certificate.worst_tcp_endpoint_m, goal.position_tol_m);
+}
+
+// 20261203T071201Z submit 10. This is a steep reach with a new orientation,
+// not an aligned lift. The old compatibility line requested 3603 samples.
+TEST(J4OnDemand, FieldSteepRightWaypointFindsAWristClearBranch) {
+  const std::string config_dir = KMPC_CONFIG_DIR;
+  const auto config = kmpc::Config::load(config_dir + "/joint_limits.yaml",
+                                         config_dir + "/kmpc_params.yaml");
+  const kmpc::Kinematics kin(std::string(KMPC_URDF_DIR) +
+                             "/Light-duty wheeled robot.urdf");
+  const kmpc::WholeBodyGuards guards(config.params, 0.0);
+  const auto policy = kmpc::policy_from_config(config, 0.6);
+  const auto weights = kmpc::load_trajectory_quality_weights(
+      config_dir + "/trajectory_quality.yaml", config.limits.dq_max, nullptr);
+
+  kmpc::RobotState state;
+  state.fresh = true;
+  state.q << 0.34905, -0.34908, 0.00000, -0.02621,
+      -2.34329, -0.78733, 2.07931, -2.06684, -1.88535, -0.77888, 0.09539,
+      2.76663, -0.93607, -1.86431, -1.81010, 2.23602, -0.08285, 0.25028;
+  kmpc::MotionTask task;
+  task.generation = 1796281997780111368ULL;
+  task.q = state.q;
+  task.left = false;
+  task.frame = kmpc::kEeFrameRight;
+  kmpc::TaskStage goal;
+  goal.geometry = kmpc::TaskGeometry::Waypoint;
+  goal.stop = kmpc::StageStop::StopRequired;
+  goal.has_orientation = true;
+  goal.position = kmpc::Vec3(0.344039, -0.374951, 1.490);
+  goal.quat = kmpc::tool_to_flange_quat_xyzw(
+      kmpc::Vec4(-0.851980633, 0.201084490, 0.138013856, 0.463299261));
+  task.stages = {goal};
+
+  const kmpc::FastTrajectoryOptimizer planner(kin, &guards, &config.collision);
+  const auto plan = planner.plan(task, state, policy, weights, kmpc::kPlannerBudgetMs);
+  ASSERT_TRUE(plan.ok) << plan.reason << " " << plan.candidate_digest;
+  ASSERT_TRUE(plan.certificate.passed);
+  ASSERT_TRUE(plan.certificate.self_collision_checked);
+  EXPECT_EQ(plan.candidate_digest, "endpoint_posture=fixed_waist");
+  EXPECT_EQ(plan.package.task_digest, kmpc::motion_task_digest(task));
+  EXPECT_LT(plan.package.samples.size(), 100u);
+  EXPECT_LT(plan.certificate.worst_tcp_endpoint_m, goal.position_tol_m);
+  ASSERT_EQ(plan.package.stage_boundaries.size(), 1u);
+  EXPECT_TRUE(plan.package.stage_boundaries.front().stop_required);
+  const int arm = kmpc::kSliceRight.begin;
+  for (const auto& q : plan.package.samples) {
+    EXPECT_TRUE(q.head<4>().isApprox(state.q.head<4>(), 1e-12));
+    EXPECT_GT(config.collision.wrist.slack_rad(q[arm + 5], q[arm + 6]), 0.0);
+  }
+  EXPECT_LT(kmpc::joint_path_foldback_rad(plan.package.samples, arm + 5), 1e-6);
+  EXPECT_LT(kmpc::joint_path_foldback_rad(plan.package.samples, arm + 6), 1e-6);
+}
