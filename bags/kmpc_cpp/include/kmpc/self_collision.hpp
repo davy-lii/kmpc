@@ -48,10 +48,11 @@ class SelfCollision {
   // 测量表面间隙与最近对名称；qdot 非零时估算最小间隙变化率（正=靠近）。
   CollisionReport measure(const Vec18& q, double dt,
                           const Vec18* qdot = nullptr) const;
+  CollisionReport measure_clearance(const Vec18& q, double dt) const;
 
  private:
   struct Sense;
-  Sense sense_at(const Vec18& q, double dt) const;
+  Sense sense_at(const Vec18& q, double dt, bool with_gradients) const;
   void add_wrist(const Vec18& q, double dt, Sense& sensed) const;
   void remember(const Sense& sensed) const;
   double estimate_closing_rate(const Vec18& q, const Vec18& qdot, double dt,

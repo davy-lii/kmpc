@@ -706,7 +706,7 @@ TrajectoryCertificate validate_actual_q_of_t(
       }
       // The certificate uses position clearance. Closing speed is evaluated
       // by the sending gate and is not needed here.
-      const CollisionReport rep = guard.measure(qs[i], kSendDt);
+      const CollisionReport rep = guard.measure_clearance(qs[i], kSendDt);
       if (rep.inside_stop || rep.wrist_limit) {
         out.self_collision_ok = false;
         note(&fault, rep.wrist_limit && !rep.inside_stop

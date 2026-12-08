@@ -2245,7 +2245,7 @@ class KmpcNode : public rclcpp::Node {
                 "kmpc v2 plan reject gen=%llu reason=%s reject=%s seq=%llu "
                 "%s seed_ms=%.3f sqp_ms=%.3f densify_ms=%.3f time_ms=%.3f "
                 "cert_ms=%.3f total_ms=%.3f over_10ms=%d deadline=%d "
-                "cands=%d chosen_seed=%d rejects=%llu candidate_digest=%s",
+                "cands=%d chosen_seed=%d rejects=%llu candidate_digest=%s approach={%s}",
                 static_cast<unsigned long long>(mt.generation),
                 plan.ok ? "stale_or_mismatch" : plan.reason.c_str(),
                 take.reject_reason,
@@ -2257,7 +2257,7 @@ class KmpcNode : public rclcpp::Node {
                 plan.deadline_hit ? 1 : 0, plan.candidates_tried,
                 plan.chosen_seed,
                 static_cast<unsigned long long>(v2_gate_.counters().rejects),
-                plan.candidate_digest.c_str());
+                plan.candidate_digest.c_str(), plan.approach_diag.c_str());
             v2_gate_.note_plan_failed(take.reject_reason);
             follower_->hold_at(q0);
             {
@@ -2334,14 +2334,15 @@ class KmpcNode : public rclcpp::Node {
               "seed_ms=%.3f sqp_ms=%.3f densify_ms=%.3f time_ms=%.3f "
               "cert_ms=%.3f total_ms=%.3f cands=%d chosen_seed=%d "
               "main_attempt=%d retry_count=%d "
-              "cand_digest=%s diag=%s",
+              "cand_digest=%s diag=%s approach={%s}",
               static_cast<unsigned long long>(plan.package.generation), result,
               why_extra, fad.worst_plan_delta_joint, fad.worst_plan_delta_rad,
               fad.meas_vs_plan_start_rad, fad.meas_vs_cmd_rad,
               fad.cmd_vs_plan_start_rad, plan.seed_ik_ms, plan.sqp_ms,
               plan.densify_ms, plan.time_law_ms, plan.certify_ms, plan.total_ms,
               plan.candidates_tried, plan.chosen_seed, plan.main_attempt_count,
-              plan.retry_count, plan.candidate_digest.c_str(), diag.c_str());
+              plan.retry_count, plan.candidate_digest.c_str(), diag.c_str(),
+              plan.approach_diag.c_str());
         };
 
         if (fad.wait_for_stable) {

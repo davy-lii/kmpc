@@ -44,6 +44,8 @@ class Kinematics {
   double total_mass() const;
 
   Eigen::Matrix4d fk(const Vec18& q18, std::string_view link) const;
+  Eigen::Matrix4d fk_with_jacobian(const Vec18& q18, std::string_view link,
+                                   Mat6x18& jacobian) const;
   Vec3 fk_pos(const Vec18& q18, std::string_view link) const;
   Vec3 fk_point(const Vec18& q18, std::string_view link, const Vec3& p_local) const;
 

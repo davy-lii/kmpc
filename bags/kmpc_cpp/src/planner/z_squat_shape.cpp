@@ -533,7 +533,8 @@ bool ik_tcp_arm(const Kinematics& kin, const std::string& frame, Vec18* q,
     if (steps != nullptr) {
       ++(*steps);
     }
-    const auto pose = kin.fk(*q, frame);
+    Mat6x18 jacobian;
+    const auto pose = kin.fk_with_jacobian(*q, frame, jacobian);
     const Vec3 ep = target - pose.col(3).head<3>();
     const Vec3 eo =
         ori_error_xyzw(quat, rot_to_quat_xyzw(pose.block<3, 3>(0, 0)));
@@ -543,7 +544,6 @@ bool ik_tcp_arm(const Kinematics& kin, const std::string& frame, Vec18* q,
       }
       return true;
     }
-    const Mat6x18 J = kin.jacobian_spatial(*q, frame);
     const int n = static_cast<int>(joints.size());
     Eigen::MatrixXd H = Eigen::MatrixXd::Zero(n, n);
     Eigen::VectorXd g = Eigen::VectorXd::Zero(n);
@@ -551,11 +551,13 @@ bool ik_tcp_arm(const Kinematics& kin, const std::string& frame, Vec18* q,
     const double kOri = ep.norm() > 0.015 ? 0.5 : 8.0;
     for (int i = 0; i < n; ++i) {
       const int ji = joints[static_cast<std::size_t>(i)];
-      g[i] = kPos * J.col(ji).head<3>().dot(ep) + kOri * J.col(ji).tail<3>().dot(eo);
+      g[i] = kPos * jacobian.col(ji).head<3>().dot(ep) +
+             kOri * jacobian.col(ji).tail<3>().dot(eo);
       for (int j = i; j < n; ++j) {
         const int jj = joints[static_cast<std::size_t>(j)];
-        double hij = kPos * J.col(ji).head<3>().dot(J.col(jj).head<3>()) +
-                     kOri * J.col(ji).tail<3>().dot(J.col(jj).tail<3>());
+        const double hij =
+            kPos * jacobian.col(ji).head<3>().dot(jacobian.col(jj).head<3>()) +
+            kOri * jacobian.col(ji).tail<3>().dot(jacobian.col(jj).tail<3>());
         H(i, j) += hij;
         if (i != j) {
           H(j, i) += hij;

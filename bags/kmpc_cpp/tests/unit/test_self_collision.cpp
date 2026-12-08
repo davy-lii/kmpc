@@ -83,6 +83,32 @@ TEST(SelfCollision, WristAngleLimitDoesNotEnterTheMeterGap) {
       << "gap_m=" << rep.min_gap << " slack_rad=" << rep.wrist_slack;
 }
 
+TEST(SelfCollision, ClearanceOnlyKeepsTheSameDecisionsWithoutJacobians) {
+  const std::string dir(KMPC_CONFIG_DIR);
+  const auto cfg = kmpc::Config::load(
+      dir + "/joint_limits.yaml", dir + "/kmpc_params.yaml");
+  const kmpc::Vec18 home = kmpc::test_fixture_q0();
+  kmpc::Vec18 folded = home;
+  folded.head<4>() << 0.072, -0.657, 0.850, 0.010;
+  folded.tail<7>() << 1.543, -1.188, 0.033, -1.033, 0.581, -0.948, 0.973;
+  kmpc::Vec18 wrist = home;
+  wrist[16] = 0.0;
+  wrist[17] = 1.60;
+  kmpc::SelfCollision guard(robot(), cfg.collision);
+  for (const auto& pose : {home, folded, wrist}) {
+    const auto expected = guard.measure(pose, cfg.params.dt);
+    robot().reset_kin_eval_stats();
+    const auto actual = guard.measure_clearance(pose, cfg.params.dt);
+    EXPECT_DOUBLE_EQ(actual.min_gap, expected.min_gap);
+    EXPECT_DOUBLE_EQ(actual.wrist_slack, expected.wrist_slack);
+    EXPECT_EQ(actual.closest, expected.closest);
+    EXPECT_EQ(actual.wrist_name, expected.wrist_name);
+    EXPECT_EQ(actual.inside_stop, expected.inside_stop);
+    EXPECT_EQ(actual.wrist_limit, expected.wrist_limit);
+    EXPECT_EQ(robot().kin_eval_stats().jac_updates, 0u);
+  }
+}
+
 // pair_closing_mps > 0 means gap is shrinking (−dq·∂gap/∂q). Old qdot [12],[13] at
 // fixture q0 actually opens clearance; rate must match a central difference on gap.
 TEST(SelfCollision, ClosingRateAgreesWithFiniteDifference) {

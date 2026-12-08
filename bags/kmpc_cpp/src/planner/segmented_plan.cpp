@@ -1148,7 +1148,8 @@ FastPlanResult plan_grasp_posture(const Kinematics& kin, const WholeBodyGuards& 
 FastPlanResult plan_single_squat_approach(
     const Kinematics& kin, const WholeBodyGuards& guards, const MotionTask& task,
     const MotionConstraintPolicy& policy, const TrajectoryCostWeights& weights,
-    double deadline_ms, const CollisionSpec* collision, bool full_yaw_span) {
+    double deadline_ms, const CollisionSpec* collision, bool full_yaw_span,
+    SquatApproachHistory* history) {
   using Clock = std::chrono::steady_clock;
   const auto start = Clock::now();
   const auto deadline = start + std::chrono::duration_cast<Clock::duration>(
@@ -1164,6 +1165,7 @@ FastPlanResult plan_single_squat_approach(
   const auto start_pose = kin.fk(task.q, task.frame);
   const Vec3 hand_delta = goal.position - start_pose.col(3).head<3>();
   const double distance = hand_delta.norm();
+  const int intervals = std::max(8, static_cast<int>(std::ceil(distance / 0.012)));
   // Leave room in the 15 s cycle for the two short movements and planning.
   // This is a preference: keep a certified plan as fallback.
   constexpr double kApproachTimeTargetS = 9.5;
@@ -1184,9 +1186,161 @@ FastPlanResult plan_single_squat_approach(
   for (int i = 0; i < 12; ++i) {
     offsets[i] = rising ? rise_magnitudes[i] * toward_upright : descent_offsets[i];
   }
+  int pitch_trials = 0;
+  int pose_trials = 0;
+  int certify_trials = 0;
+  double pose_search_ms = 0.0;
+  double time_cert_ms = 0.0;
+  double reuse_trial_ms = 0.0;
+  double selected_pitch_deg = 0.0;
+  double start_delta_rad = -1.0;
+  const char* reuse = "disabled";
+  std::string reuse_reason = "none";
+  uint64_t reference_gen = 0;
+  double reference_s = 0.0;
+  const auto elapsed_ms = [](Clock::time_point since) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - since).count();
+  };
+  const auto try_pose = [&](const Vec18& end_pose, double* coarse_duration_s,
+                            double budget_cap_ms) {
+    ++pose_trials;
+    const Vec18 delta = end_pose - task.q;
+    JointCurve samples;
+    samples.reserve(intervals + 1);
+    for (int i = 0; i <= intervals; ++i) {
+      const double progress = static_cast<double>(i) / intervals;
+      samples.push_back(task.q + progress * delta);
+    }
+    advance_early_squat(kin, body_z0, samples);
+    const double chord_time = intervals *
+        (samples[1] - samples[0]).cwiseAbs().cwiseQuotient(speed_limits).maxCoeff();
+    const double travel_time = delta.cwiseAbs().cwiseQuotient(speed_limits).maxCoeff();
+    const bool uneven_progress = chord_time > 1.25 * travel_time;
+    FastPlanResult plan;
+    if (rising && result.ok && travel_time >= best_coarse_duration_s) {
+      plan.reason = "travel_lower_bound";
+      return plan;
+    }
+    StageBoundary end;
+    end.sample_index = samples.size() - 1;
+    end.stage_id = goal.stage_id;
+    end.stop_required = true;
+    end.position_tol_m = goal.position_tol_m;
+    end.orientation_tol_rad = goal.orientation_tol_rad;
+    end.has_orientation = goal.has_orientation;
+    TrajectoryPackage shape;
+    shape.start_q = task.q;
+    shape.samples = samples;
+    if (!check_prep_z_squat_shape(task, shape, kin, end.sample_index).ok) {
+      plan.reason = "prep_squat_shape";
+      return plan;
+    }
+    if (collision != nullptr &&
+        !curve_samples_clear(samples, kin, *collision, nullptr, nullptr, &plan.reason)) {
+      return plan;
+    }
+    const auto certify_start = Clock::now();
+    ++certify_trials;
+    plan = time_and_certify_joint_path_impl(
+        kin, guards, task, policy, weights, samples, {end}, collision,
+        std::min(budget_left(), budget_cap_ms), TimeLawProfile::Default, true,
+        uneven_progress ? coarse_duration_s : nullptr);
+    time_cert_ms += elapsed_ms(certify_start);
+    if (!uneven_progress) *coarse_duration_s = plan.duration_s;
+    return plan;
+  };
+  const auto set_selected = [&](FastPlanResult plan, double offset, double coarse_s) {
+    best_coarse_duration_s = rising ? plan.duration_s : coarse_s;
+    selected_pitch_deg = offset;
+    plan.candidate_digest = rising
+        ? (offset == 0.0 ? "single_approach=z_unfold" : "single_approach=z_unfold_and_pitch")
+        : (offset == 0.0 ? "single_approach=z_fold" : "single_approach=z_fold_and_pitch");
+    if (full_yaw_span) plan.candidate_digest += " yaw_to_target=1";
+    plan.package.quality_report = plan.candidate_digest;
+    result = std::move(plan);
+  };
+  const auto finish = [&]() {
+    std::ostringstream diag;
+    const double yaw_peak = result.ok
+        ? std::abs(result.package.samples.back()[kIdxYaw] - task.q[kIdxYaw]) : 0.0;
+    diag << "left=" << task.left << " reuse=" << reuse << " reuse_why=" << reuse_reason
+         << " ref_gen=" << reference_gen << " ref_exec_s=" << reference_s
+         << " target_xyz=" << goal.position.x() << ',' << goal.position.y() << ',' << goal.position.z()
+         << " start_delta_rad=" << start_delta_rad
+         << " pitch_trials=" << pitch_trials << " pose_trials=" << pose_trials
+         << " certify_trials=" << certify_trials << " search_ms=" << pose_search_ms
+         << " reuse_trial_ms=" << reuse_trial_ms
+         << " time_cert_total_ms=" << time_cert_ms << " pitch_deg=" << selected_pitch_deg
+         << " rank_s=" << best_coarse_duration_s << " exec_s=" << result.duration_s
+         << " yaw_peak_deg=" << yaw_peak * 180.0 / kPi
+         << " body_dz_m=" << result.body_dz_m
+         << " end=" << (!result.ok ? result.reason :
+                         pitch_trials == 0 ? "reused" :
+                         best_coarse_duration_s <= kApproachTimeTargetS ? "target" :
+                         budget_left() <= 0.0 ? "budget" : "exhausted");
+    result.approach_diag = diag.str();
+    result.total_ms = elapsed_ms(start);
+    return std::move(result);
+  };
+  SquatApproachHistory::Entry* prior = nullptr;
+  uint64_t task_key = 0;
+  uint64_t limits_key = 0;
+  const bool history_enabled = history != nullptr && !rising && !full_yaw_span &&
+      !task.dq_known && !task.model_digest.empty();
+  if (history_enabled) {
+    MotionTask identity = task;
+    identity.generation = 0;
+    task_key = motion_task_digest(identity);
+    limits_key = limits_digest_of(policy);
+    reuse = "miss";
+    for (auto& entry : history->entries) {
+      if (entry.duration_s <= 0.0 || entry.task_key != task_key ||
+          entry.limits_key != limits_key) continue;
+      const double delta = (entry.start - task.q).cwiseAbs().maxCoeff();
+      if (prior == nullptr || delta < start_delta_rad) {
+        prior = &entry;
+        start_delta_rad = delta;
+      }
+    }
+    if (prior != nullptr) {
+      reference_gen = prior->generation;
+      reference_s = prior->duration_s;
+      constexpr double kRepeatStartRad = 0.001;
+      constexpr double kRepeatBudgetMs = 100.0;
+      if (start_delta_rad > kRepeatStartRad) {
+        reuse_reason = "start_changed";
+      } else if (budget_left() < 2.0 * kRepeatBudgetMs) {
+        reuse_reason = "budget";
+      } else {
+        reuse = "fallback";
+        Vec18 endpoint = prior->endpoint;
+        const int idle_arm = task.left ? kSliceRight.begin : kSliceLeft.begin;
+        endpoint.segment<7>(idle_arm) = task.q.segment<7>(idle_arm);
+        const double old_yaw = prior->endpoint[kIdxYaw] - prior->start[kIdxYaw];
+        endpoint[kIdxYaw] = task.q[kIdxYaw] + old_yaw;
+        double coarse_s = 0.0;
+        const auto reuse_start = Clock::now();
+        auto plan = try_pose(endpoint, &coarse_s, kRepeatBudgetMs);
+        reuse_trial_ms = elapsed_ms(reuse_start);
+        const auto send_ticks = [](double duration_s) {
+          return std::ceil(duration_s / 0.004);
+        };
+        if (plan.ok && send_ticks(plan.duration_s) <= send_ticks(prior->duration_s)) {
+          reuse = "hit";
+          set_selected(std::move(plan), prior->pitch_offset_deg, coarse_s);
+          return finish();
+        }
+        reuse_reason = plan.ok ? "duration_regression" : plan.reason.substr(0, plan.reason.find_first_of(": "));
+      }
+    }
+  }
   const auto sample_poses = [&](double offset) {
-    return search_single_approach_poses(
+    ++pitch_trials;
+    const auto search_start = Clock::now();
+    auto poses = search_single_approach_poses(
         kin, task, policy, deg_to_rad(offset), deadline, full_yaw_span);
+    pose_search_ms += elapsed_ms(search_start);
+    return poses;
   };
   JointCurve next_poses;
   bool sampled_next_pitch = false;
@@ -1220,77 +1374,29 @@ FastPlanResult plan_single_squat_approach(
     const double offset = offsets[i];
     for (const Vec18& end_pose : poses) {
       if (budget_left() <= 0.0) break;
-      const int intervals = std::max(8, static_cast<int>(std::ceil(distance / 0.012)));
-      const Vec18 delta = end_pose - task.q;
-      JointCurve samples;
-      samples.reserve(intervals + 1);
-      for (int i = 0; i <= intervals; ++i) {
-        const double s = static_cast<double>(i) / intervals;
-        samples.push_back(task.q + s * delta);
-      }
-      advance_early_squat(kin, body_z0, samples);
-      // The early-fold warp is concave, so the first chord carries its
-      // steepest waist slope. Retiming is useful when applying that chord
-      // to the entire path would add at least 25% to joint travel time.
-      const double chord_time = intervals *
-          (samples[1] - samples[0]).cwiseAbs().cwiseQuotient(speed_limits).maxCoeff();
-      const double travel_time = delta.cwiseAbs().cwiseQuotient(speed_limits).maxCoeff();
-      const bool uneven_progress = chord_time > 1.25 * travel_time;
-      // A rise ranks by the certified duration. Skip a candidate whose joint
-      // travel cannot beat the plan already in hand.
-      if (rising && result.ok && travel_time >= best_coarse_duration_s) continue;
-      StageBoundary end;
-      end.sample_index = samples.size() - 1;
-      end.stage_id = goal.stage_id;
-      end.stop_required = true;
-      end.position_tol_m = goal.position_tol_m;
-      end.orientation_tol_rad = goal.orientation_tol_rad;
-      end.has_orientation = goal.has_orientation;
-      TrajectoryPackage shape;
-      shape.start_q = task.q;
-      shape.samples = samples;
-      if (!check_prep_z_squat_shape(task, shape, kin, end.sample_index).ok) continue;
-      // The 250 Hz certificate walks the whole send grid. A joint node that
-      // is already inside the stop distance fails that certificate, so reject
-      // it before building the time law.
-      if (collision != nullptr) {
-        std::string fault;
-        if (!curve_samples_clear(samples, kin, *collision, nullptr, nullptr, &fault)) {
-          if (!result.ok) result.reason = fault;
-          continue;
-        }
-      }
       double coarse_duration_s = 0.0;
-      auto plan = time_and_certify_joint_path_impl(
-          kin, guards, task, policy, weights, samples, {end}, collision,
-          budget_left(), TimeLawProfile::Default, true,
-          uneven_progress ? &coarse_duration_s : nullptr);
-      if (!uneven_progress) coarse_duration_s = plan.duration_s;
+      auto plan = try_pose(end_pose, &coarse_duration_s, budget_left());
       if (!plan.ok) {
-        if (!result.ok) result.reason = plan.reason;
+        if (!result.ok && plan.reason != "prep_squat_shape") result.reason = plan.reason;
         continue;
       }
       const double rank_s = rising ? plan.duration_s : coarse_duration_s;
       if (!result.ok || rank_s < best_coarse_duration_s) {
-        best_coarse_duration_s = rank_s;
-        if (rising) {
-          plan.candidate_digest = offset == 0.0 ? "single_approach=z_unfold"
-                                                : "single_approach=z_unfold_and_pitch";
-        } else {
-          plan.candidate_digest = offset == 0.0 ? "single_approach=z_fold"
-                                                : "single_approach=z_fold_and_pitch";
-        }
-        if (full_yaw_span) plan.candidate_digest += " yaw_to_target=1";
-        plan.package.quality_report = plan.candidate_digest;
-        result = std::move(plan);
+        set_selected(std::move(plan), offset, coarse_duration_s);
       }
       break;
     }
     if (result.ok && best_coarse_duration_s <= kApproachTimeTargetS) break;
   }
-  result.total_ms =
-      std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-  return result;
+  if (history_enabled && result.ok) {
+    if (prior == nullptr || reuse_reason == "start_changed") {
+      prior = &history->entries[history->next];
+      history->next = (history->next + 1) % history->entries.size();
+    }
+    *prior = {task_key, limits_key, task.generation, task.q, result.package.samples.back(),
+              selected_pitch_deg, result.duration_s};
+  }
+  return finish();
 }
 
 FastPlanResult plan_two_stage_prep_lin(

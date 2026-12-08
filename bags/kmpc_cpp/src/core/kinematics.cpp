@@ -262,6 +262,14 @@ Vec3 Kinematics::fk_pos(const Vec18& q18, std::string_view link) const {
   return fk(q18, link).col(3).head<3>();
 }
 
+Eigen::Matrix4d Kinematics::fk_with_jacobian(
+    const Vec18& q18, std::string_view link, Mat6x18& jacobian) const {
+  impl_->update_fk_jac(q18);
+  const auto frame = impl_->frame_id(link);
+  jacobian = impl_->extract_spatial(frame, nullptr);
+  return impl_->data.oMf[frame].toHomogeneousMatrix();
+}
+
 Vec3 Kinematics::fk_point(
     const Vec18& q18, std::string_view link, const Vec3& p_local) const {
   impl_->update_fk(q18);

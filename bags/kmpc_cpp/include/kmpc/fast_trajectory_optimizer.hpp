@@ -6,6 +6,7 @@
 // joint interpolation only, and the certified package is what validation
 // sees. No direction sign hard gate, no smooth_reversal patch.
 
+#include <array>
 #include <string>
 
 #include "kmpc/config.hpp"
@@ -24,6 +25,20 @@ inline constexpr double kPlannerBudgetMs = 1000.0;
 // Soft perf statistic only — logged as over_10ms; never rejects.
 inline constexpr double kPlannerPerfStatMs = 10.0;
 
+struct SquatApproachHistory {
+  struct Entry {
+    uint64_t task_key = 0;
+    uint64_t limits_key = 0;
+    uint64_t generation = 0;
+    Vec18 start = Vec18::Zero();
+    Vec18 endpoint = Vec18::Zero();
+    double pitch_offset_deg = 0.0;
+    double duration_s = 0.0;
+  };
+  std::array<Entry, 8> entries{};
+  std::size_t next = 0;
+};
+
 struct FastPlanResult {
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
   bool ok = false;
@@ -32,6 +47,7 @@ struct FastPlanResult {
   // One-line attempt summary (task/posture/timings/fail/retry). Logged once per
   // plan; not a 250 Hz stream. Legacy name candidate_digest kept for ROS adopt.
   std::string candidate_digest;
+  std::string approach_diag;
   TrajectoryPackage package;
   TrajectoryCertificate certificate;
   int iterations = 0;
@@ -105,6 +121,7 @@ class FastTrajectoryOptimizer {
   const Kinematics& kin_;
   const WholeBodyGuards* guards_;
   const CollisionSpec* collision_ = nullptr;
+  mutable SquatApproachHistory squat_history_;
 };
 
 }  // namespace kmpc

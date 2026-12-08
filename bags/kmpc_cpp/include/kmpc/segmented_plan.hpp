@@ -41,7 +41,7 @@ FastPlanResult plan_single_squat_approach(
     const Kinematics& kin, const WholeBodyGuards& guards, const MotionTask& task,
     const MotionConstraintPolicy& policy, const TrajectoryCostWeights& weights,
     double deadline_ms, const CollisionSpec* collision,
-    bool full_yaw_span = false);
+    bool full_yaw_span = false, SquatApproachHistory* history = nullptr);
 
 // Same final time law + 250 Hz certificate used after the PREP/LIN splice.
 // samples are path nodes; stage_boundaries.sample_index indexes those nodes.

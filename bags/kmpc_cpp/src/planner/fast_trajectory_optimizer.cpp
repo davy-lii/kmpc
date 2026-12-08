@@ -5220,7 +5220,8 @@ FastPlanResult FastTrajectoryOptimizer::plan(
             const double remaining = remaining_ms();
             const double budget = remaining < 0.0 ? 1000.0 : remaining;
             return finish(plan_single_squat_approach(
-                kin_, *guards_, resolved, reach, weights, budget, collision_, cross_body));
+                kin_, *guards_, resolved, reach, weights, budget, collision_,
+                cross_body, &squat_history_));
           }
           if (rising_approach &&
               task.frame == (task.left ? kEeFrameLeft : kEeFrameRight)) {

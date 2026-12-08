@@ -62,7 +62,7 @@ bool curve_samples_clear(const JointCurve& samples, const Kinematics& kin,
   double gmin = 1.0e9;
   std::string close;
   for (std::size_t i = 0; i < samples.size(); ++i) {
-    const CollisionReport rep = guard.measure(samples[i], 0.02, nullptr);
+    const CollisionReport rep = guard.measure_clearance(samples[i], 0.02);
     if (rep.min_gap < gmin) {
       gmin = rep.min_gap;
       close = rep.closest;

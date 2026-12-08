@@ -171,7 +171,8 @@ void SelfCollision::add_wrist(const Vec18& q, double /*dt*/, Sense& sensed) cons
   }
 }
 
-SelfCollision::Sense SelfCollision::sense_at(const Vec18& q, double dt) const {
+SelfCollision::Sense SelfCollision::sense_at(
+    const Vec18& q, double dt, bool with_gradients) const {
   Sense sensed;
   if (!spec_.enable || spec_.pairs.empty()) {
     add_wrist(q, dt, sensed);
@@ -197,6 +198,13 @@ SelfCollision::Sense SelfCollision::sense_at(const Vec18& q, double dt) const {
     const SegmentClosest seg = closest_segments(ea.a, ea.b, eb.a, eb.b);
     Vec3 n = seg.c2 - seg.c1;
     const double center = n.norm();
+    const double gap = center - cap_a.radius - cap_b.radius;
+    if (gap < sensed.min_gap) {
+      sensed.min_gap = gap;
+      sensed.closest_ia = pair.ia;
+      sensed.closest_ib = pair.ib;
+    }
+    if (!with_gradients) continue;
     if (center < 1.0e-8) {
       n = 0.5 * (eb.a + eb.b) - 0.5 * (ea.a + ea.b);
       if (n.norm() < 1.0e-8) {
@@ -206,12 +214,6 @@ SelfCollision::Sense SelfCollision::sense_at(const Vec18& q, double dt) const {
       }
     } else {
       n /= center;
-    }
-    const double gap = center - cap_a.radius - cap_b.radius;
-    if (gap < sensed.min_gap) {
-      sensed.min_gap = gap;
-      sensed.closest_ia = pair.ia;
-      sensed.closest_ib = pair.ib;
     }
     const Vec3 p_local_a =
         (1.0 - seg.s) * from_array(cap_a.p0) + seg.s * from_array(cap_a.p1);
@@ -235,9 +237,11 @@ SelfCollision::Sense SelfCollision::sense_at(const Vec18& q, double dt) const {
     hit.row = row;
     ++sensed.n;
   }
-  std::sort(
-      sensed.hits.begin(), sensed.hits.begin() + sensed.n,
-      [](const Sense::Hit& a, const Sense::Hit& b) { return a.gap < b.gap; });
+  if (with_gradients) {
+    std::sort(
+        sensed.hits.begin(), sensed.hits.begin() + sensed.n,
+        [](const Sense::Hit& a, const Sense::Hit& b) { return a.gap < b.gap; });
+  }
   add_wrist(q, dt, sensed);
   return sensed;
 }
@@ -276,13 +280,20 @@ CollisionReport SelfCollision::measure(const Vec18& q, double dt,
   if (!enabled()) {
     return CollisionReport{};
   }
-  const Sense sensed = sense_at(q, dt);
+  const Sense sensed = sense_at(q, dt, true);
   remember(sensed);
   if (qdot != nullptr && qdot->allFinite()) {
     last_.pair_closing_mps = estimate_closing_rate(q, *qdot, dt, sensed);
   } else {
     last_.pair_closing_mps = 0.0;
   }
+  return last_;
+}
+
+CollisionReport SelfCollision::measure_clearance(const Vec18& q, double dt) const {
+  if (!enabled()) return CollisionReport{};
+  remember(sense_at(q, dt, false));
+  last_.pair_closing_mps = 0.0;
   return last_;
 }
 

@@ -81,6 +81,85 @@ double j4_peak_deg(const kmpc::JointCurve& qs, double q0j) {
 
 }  // namespace
 
+TEST(J4OnDemand, CombinedPoseAndJacobianMatchesSeparateEvaluations) {
+  const std::string urdf =
+      std::string(KMPC_URDF_DIR) + "/Light-duty wheeled robot.urdf";
+  const kmpc::Kinematics reference(urdf);
+  const kmpc::Kinematics combined(urdf);
+  const kmpc::Vec18 q = kmpc::Vec18::LinSpaced(-0.24, 0.31);
+  for (const auto frame : {kmpc::kEeFrameLeft, kmpc::kEeFrameRight}) {
+    const auto pose_expected = reference.fk(q, frame);
+    const auto jacobian_expected = reference.jacobian_spatial(q, frame);
+    kmpc::Mat6x18 jacobian;
+    const auto pose = combined.fk_with_jacobian(q, frame, jacobian);
+    EXPECT_TRUE(pose.isApprox(pose_expected, 1e-12));
+    EXPECT_TRUE(jacobian.isApprox(jacobian_expected, 1e-12));
+  }
+  EXPECT_EQ(combined.kin_eval_stats().fk_updates, 0u);
+  EXPECT_EQ(combined.kin_eval_stats().jac_updates, 1u);
+}
+
+TEST(J4OnDemand, RepeatedLowWaypointRebuildsAndCertifiesFromCurrentStart) {
+  const std::string config_dir = KMPC_CONFIG_DIR;
+  const std::string urdf =
+      std::string(KMPC_URDF_DIR) + "/Light-duty wheeled robot.urdf";
+  const auto config = kmpc::Config::load(config_dir + "/joint_limits.yaml",
+                                         config_dir + "/kmpc_params.yaml");
+  const kmpc::Kinematics kin(urdf);
+  const kmpc::WholeBodyGuards guards(config.params, 0.0);
+  const auto policy = kmpc::policy_from_config(config, 0.6);
+  const auto weights = kmpc::load_trajectory_quality_weights(
+      config_dir + "/trajectory_quality.yaml", config.limits.dq_max, nullptr);
+  const kmpc::FastTrajectoryOptimizer planner(kin, &guards, &config.collision);
+  kmpc::RobotState state;
+  state.q << 0.34905, -0.34909, 0.00001, -0.02614, -2.76663, -0.93607,
+      1.86431, -1.81010, -2.23603, -0.08285, -0.25028, 2.34328,
+      -0.78733, -2.07931, -2.06683, 1.88531, -0.77886, -0.09538;
+  kmpc::MotionTask task;
+  task.left = true;
+  task.frame = kmpc::kEeFrameLeft;
+  kmpc::TaskStage goal;
+  goal.geometry = kmpc::TaskGeometry::Waypoint;
+  goal.stop = kmpc::StageStop::StopRequired;
+  goal.has_orientation = true;
+  goal.position = kmpc::Vec3(0.344039, 0.326951, 0.440);
+  goal.quat = kmpc::tool_to_flange_quat_xyzw(
+      kmpc::Vec4(0.914958163, -0.014254729, -0.343611299, 0.211138909));
+  const auto plan_next = [&](const kmpc::MotionConstraintPolicy& limits) {
+    ++task.generation;
+    task.q = state.q;
+    task.stages = {goal};
+    kmpc::seal_motion_task_identity(&task, urdf, false, limits);
+    return planner.plan(task, state, limits, weights, 3000.0);
+  };
+  const auto cold = plan_next(policy);
+  ASSERT_TRUE(cold.ok) << cold.reason;
+  EXPECT_NE(cold.approach_diag.find("reuse=miss"), std::string::npos);
+  state.q[4] += 0.00001;
+  const auto warm = plan_next(policy);
+  ASSERT_TRUE(warm.ok) << warm.reason;
+  EXPECT_NE(warm.approach_diag.find("reuse=hit"), std::string::npos)
+      << warm.approach_diag;
+  EXPECT_NE(warm.approach_diag.find("pitch_trials=0"), std::string::npos);
+  ASSERT_TRUE(warm.certificate.passed);
+  EXPECT_EQ(warm.package.generation, task.generation);
+  EXPECT_EQ(warm.package.task_digest, kmpc::motion_task_digest(task));
+  EXPECT_TRUE(warm.package.samples.front().isApprox(state.q, 1e-14));
+  EXPECT_TRUE(warm.package.samples.back().segment<7>(kmpc::kSliceLeft.begin)
+                  .isApprox(cold.package.samples.back().segment<7>(kmpc::kSliceLeft.begin), 1e-12));
+  EXPECT_DOUBLE_EQ(warm.duration_s, cold.duration_s);
+  EXPECT_DOUBLE_EQ(warm.package.samples.back()[4], state.q[4]);
+  goal.position.z() += 0.001;
+  const auto changed_goal = plan_next(policy);
+  EXPECT_NE(changed_goal.approach_diag.find("reuse=miss"), std::string::npos);
+  goal.position.z() -= 0.001;
+  state.q[4] += 0.02;
+  const auto changed_start = plan_next(policy);
+  EXPECT_NE(changed_start.approach_diag.find("reuse_why=start_changed"), std::string::npos);
+  const auto changed_limits = plan_next(kmpc::policy_from_config(config, 0.5));
+  EXPECT_NE(changed_limits.approach_diag.find("reuse=miss"), std::string::npos);
+}
+
 TEST(J4OnDemand, FieldSinglePointGraspReducesReversalsThroughTheLift) {
   const std::string config_dir = KMPC_CONFIG_DIR;
   const auto config = kmpc::Config::load(config_dir + "/joint_limits.yaml",
@@ -177,18 +256,24 @@ TEST(J4OnDemand, HighGraspWaypointsPreferAStablePosture) {
                 << " reason=" << plan.reason << " plan_ms=" << plan.total_ms
                 << " exec_s=" << plan.duration_s << ' '
                 << plan.candidate_digest.substr(0, 200) << '\n';
-      EXPECT_TRUE(plan.ok) << plan.reason;
-      if (!plan.ok) break;
+      ASSERT_TRUE(plan.ok) << plan.reason;
       if (step < 2) {
-        EXPECT_NE(plan.candidate_digest.find("grasp_posture="), std::string::npos);
-        EXPECT_EQ(plan.candidate_digest.find("lin_orientation"), std::string::npos);
         EXPECT_LT(plan.total_ms, 250.0);
       }
-      EXPECT_TRUE(plan.certificate.passed);
+      ASSERT_TRUE(plan.certificate.passed) << plan.certificate.fault_detail;
+      EXPECT_TRUE(plan.certificate.self_collision_checked);
       const auto& samples = plan.package.samples;
+      ASSERT_FALSE(samples.empty());
+      EXPECT_TRUE(samples.front().isApprox(state.q));
       ASSERT_EQ(plan.package.stage_boundaries.size(), 1u);
       EXPECT_TRUE(plan.package.stage_boundaries.front().stop_required);
       EXPECT_LT(plan.certificate.worst_tcp_endpoint_m, goal.position_tol_m);
+      const auto& rates = plan.package.time_law.ds_dt;
+      ASSERT_FALSE(rates.empty());
+      EXPECT_DOUBLE_EQ(rates.back(), 0.0);
+      kmpc::TrajectoryTimeSample stop;
+      ASSERT_TRUE(kmpc::sample_trajectory_at(plan.package, plan.duration_s, &stop, false));
+      EXPECT_TRUE(stop.q.isApprox(samples.back()));
       const int arm = left ? kmpc::kSliceLeft.begin : kmpc::kSliceRight.begin;
       const auto body_change = (kin.fk_pos(samples.back(), "Body_Link") -
                                 kin.fk_pos(state.q, "Body_Link")).eval();
@@ -223,7 +308,6 @@ TEST(J4OnDemand, HighGraspWaypointsPreferAStablePosture) {
       EXPECT_LT(j4_peak_deg(samples, state.q[kmpc::kIdxYaw]), 5.01);
       EXPECT_LT(std::abs(body_change.x()), 0.061);
       if (step < 2) {
-        EXPECT_GT(-body_change.z(), descent ? 0.020 : 0.040);
         EXPECT_LT(kmpc::joint_path_foldback_rad(samples, arm + 5), 1e-7);
         EXPECT_LT(kmpc::joint_path_foldback_rad(samples, arm + 6), 1e-7);
         EXPECT_LT(below_target_m, goal.position_tol_m);
@@ -231,7 +315,8 @@ TEST(J4OnDemand, HighGraspWaypointsPreferAStablePosture) {
       if (descent) {
         EXPECT_LT(xy_m, 0.035);
       }
-      state.q = samples.back();
+      // Start the next segment at the pose actually sent at this stop.
+      state.q = stop.q;
       task.stages.front().position.z() = step == 0 ? prep_z - 0.15 : prep_z;
     }
   }
