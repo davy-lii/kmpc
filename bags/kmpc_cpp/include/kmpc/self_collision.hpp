@@ -23,6 +23,10 @@ bool damper_rhs(
     double gap, double d_stop, double d_influence, double xi, double dt,
     double max_sep, double* rhs);
 
+// Supplemental paired-motion coverage using the configured arm geometry.
+// Unavailable unless all six forearm/wrist/hand capsules are present.
+CollisionSpec dual_arm_collision_spec(const CollisionSpec& collision);
+
 struct CollisionReport {
   int active = 0;
   double min_gap = 1.0e9;

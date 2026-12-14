@@ -119,6 +119,33 @@ SelfCollision::SelfCollision(const Kinematics& kin, const CollisionSpec& spec)
   }
 }
 
+CollisionSpec dual_arm_collision_spec(const CollisionSpec& collision) {
+  if (!collision.enable || collision.pairs.empty()) {
+    return {};
+  }
+  const auto capsule_index = [&](const char* name) {
+    const auto it = std::find_if(collision.capsules.begin(), collision.capsules.end(),
+                                 [&](const CapsuleGeom& cap) { return cap.name == name; });
+    return it == collision.capsules.end() ? -1 : static_cast<int>(it - collision.capsules.begin());
+  };
+  const std::array<int, 3> left{capsule_index("l_forearm"), capsule_index("l_wrist"),
+                               capsule_index("l_hand")};
+  const std::array<int, 3> right{capsule_index("r_forearm"), capsule_index("r_wrist"),
+                                capsule_index("r_hand")};
+  CollisionSpec extra = collision;
+  extra.pairs.clear();
+  extra.wrist.enable = false;  // Checked by the original collision spec.
+  for (int l : left) {
+    for (int r : right) {
+      if (l < 0 || r < 0) {
+        return {};
+      }
+      extra.pairs.push_back({l, r});
+    }
+  }
+  return extra;
+}
+
 void SelfCollision::remember(const Sense& sensed) const {
   last_.active = sensed.n;
   last_.min_gap = sensed.min_gap;

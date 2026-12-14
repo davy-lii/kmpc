@@ -1,4 +1,5 @@
 #include "kmpc/trajectory_follower.hpp"
+#include "kmpc/trajectory_validator.hpp"
 
 #include <cmath>
 #include <limits>
@@ -429,6 +430,12 @@ bool TrajectoryFollower::evaluate_stage_settle(const Vec18& q_stage,
   if (ori_err > ori_tol) {
     if (fail_tag != nullptr) {
       *fail_tag = "ack_ori_drift";
+    }
+    return false;
+  }
+  if (package_.right_target && !paired_targets_reached(package_, kin_, q_meas)) {
+    if (fail_tag != nullptr) {
+      *fail_tag = "paired_target_not_reached";
     }
     return false;
   }
@@ -1033,7 +1040,7 @@ FollowerTick TrajectoryFollower::step(const Vec18& q_meas, double dt,
   Vec18 q_ref = q_plan;
   const char* fail = nullptr;
   bool qp_used = false;
-  if (enable_qp_ && !sender_timed) {
+  if (enable_qp_ && !sender_timed && !package_.right_target) {
     const Vec3 p_plan = kin_.fk_pos(q_plan, ee_frame(package_.left));
     const Vec3 p_meas = kin_.fk_pos(q_meas, ee_frame(package_.left));
     const double err = (p_meas - p_plan).norm();

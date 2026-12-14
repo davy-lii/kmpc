@@ -102,6 +102,7 @@ add_library(kmpc_core
   src/planner/trajectory_validator.cpp
   src/planner/time_parameterizer.cpp
   src/planner/fast_trajectory_optimizer.cpp
+  src/planner/dual_arm_planner.cpp
   src/planner/unified_multistage_planner.cpp
   src/planner/segmented_plan.cpp
   src/planner/z_squat_shape.cpp
@@ -171,6 +172,7 @@ if(BUILD_TESTING)
   kmpc_add_interp_test()
   kmpc_add_test(test_line_path tests/unit/test_line_path.cpp)
   kmpc_add_test(test_line_contract tests/unit/test_line_contract.cpp)
+  kmpc_add_test(test_dual_arm_planner tests/unit/test_dual_arm_planner.cpp)
   kmpc_add_test(test_constraint_policy tests/unit/test_constraint_policy.cpp)
   kmpc_add_test(test_motion_evaluator tests/unit/test_motion_evaluator.cpp)
   kmpc_add_test(test_r40_rise_soft_wall tests/unit/test_r40_rise_soft_wall.cpp)

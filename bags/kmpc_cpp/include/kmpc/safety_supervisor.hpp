@@ -7,10 +7,12 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include "kmpc/constraint_policy.hpp"
 #include "kmpc/kinematics.hpp"
+#include "kmpc/self_collision.hpp"
 #include "kmpc/trajectory_package.hpp"
 #include "kmpc/types.hpp"
 #include "kmpc/whole_body_guards.hpp"
@@ -81,6 +83,7 @@ class SafetySupervisor {
   void set_tcp_tube_m(double m) { tcp_tube_m_ = std::max(m, 1e-4); }
   void set_track_err_m(double m) { track_err_m_ = std::max(m, 1e-4); }
   void set_follow_err_rad(double r) { follow_err_rad_ = std::max(r, 1e-6); }
+  void configure_paired_collision(const CollisionSpec& spec);
 
   // Offline default commits accepted checks. Production validates without commit
   // and records the actual output with note_sent(), including fault holds.
@@ -106,6 +109,7 @@ class SafetySupervisor {
   const Kinematics& kin_;
   const WholeBodyGuards* guards_;
   MotionConstraintPolicy policy_;
+  std::optional<SelfCollision> paired_collision_;
   Vec18 last_safe_ = Vec18::Zero();
   Vec18 start_anchor_ = Vec18::Zero();
   Vec18 q_last_send_ = Vec18::Zero();

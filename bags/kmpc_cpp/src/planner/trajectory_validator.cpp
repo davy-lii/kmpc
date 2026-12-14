@@ -742,4 +742,23 @@ TrajectoryCertificate validate_actual_q_of_t(
   return out;
 }
 
+bool paired_targets_reached(const TrajectoryPackage& package,
+                            const Kinematics& kin, const Vec18& measured_q) {
+  if (!package.left_target || !package.right_target || !measured_q.allFinite()) {
+    return false;
+  }
+  const auto reached = [&](const TaskStage& goal, std::string_view frame) {
+    const auto pose = kin.fk(measured_q, frame);
+    const double position_error = (pose.col(3).head<3>() - goal.position).norm();
+    if (!(position_error <= goal.position_tol_m)) {
+      return false;
+    }
+    return !goal.has_orientation ||
+           ori_error_xyzw(goal.quat, rot_to_quat_xyzw(pose.block<3, 3>(0, 0))).norm()
+               <= goal.orientation_tol_rad;
+  };
+  return reached(*package.left_target, kEeFrameLeft) &&
+         reached(*package.right_target, kEeFrameRight);
+}
+
 }  // namespace kmpc

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -154,6 +155,8 @@ struct MotionTask {
   std::string frame;
   std::string model_digest;
   std::vector<TaskStage, Eigen::aligned_allocator<TaskStage>> stages;
+  // One simultaneous right-hand endpoint paired with the single left stage.
+  std::optional<TaskStage> right_target;
 };
 
 struct RobotState {
@@ -189,7 +192,7 @@ inline uint64_t motion_task_digest(const MotionTask& task) {
   mix_str(task.frame);
   mix_str(task.model_digest);
   mix(static_cast<uint64_t>(task.stages.size()));
-  for (const auto& st : task.stages) {
+  const auto mix_stage = [&](const TaskStage& st) {
     mix(static_cast<uint64_t>(st.geometry));
     mix(st.stage_id);
     mix(st.has_orientation ? 1u : 0u);
@@ -204,6 +207,13 @@ inline uint64_t motion_task_digest(const MotionTask& task) {
     mixd(st.quat.w());
     mixd(st.position_tol_m);
     mixd(st.orientation_tol_rad);
+  };
+  for (const auto& st : task.stages) {
+    mix_stage(st);
+  }
+  if (task.right_target) {
+    mix(0x4455414cULL);
+    mix_stage(*task.right_target);
   }
   return h;
 }

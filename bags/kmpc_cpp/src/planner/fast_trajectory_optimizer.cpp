@@ -7,6 +7,7 @@
 
 #include "kmpc/fast_trajectory_optimizer.hpp"
 
+#include "kmpc/dual_arm_planner.hpp"
 #include "kmpc/j4_action_direction.hpp"
 #include "kmpc/segmented_plan.hpp"
 #include "kmpc/z_squat_shape.hpp"
@@ -4929,6 +4930,11 @@ FastPlanResult FastTrajectoryOptimizer::plan_joint_samples(
     const MotionTask& task, const RobotState& state,
     const MotionConstraintPolicy& policy, const TrajectoryCostWeights& weights,
     double deadline_ms) const {
+  if (task.right_target) {
+    FastPlanResult fail;
+    fail.reason = "dual_point_requires_certified_plan";
+    return fail;
+  }
   if (deadline_ms == 0.0) {
     FastPlanResult fail;
     fail.reason = "deadline";
@@ -4944,6 +4950,10 @@ FastPlanResult FastTrajectoryOptimizer::plan_monolithic(
     const MotionTask& task, const RobotState& state,
     const MotionConstraintPolicy& policy, const TrajectoryCostWeights& weights,
     double deadline_ms) const {
+  if (task.right_target) {
+    return plan_dual_arm_point(kin_, guards_, collision_, task, state, policy,
+                               deadline_ms);
+  }
   return plan_monolithic_with_yaw_search(task, state, policy, weights, deadline_ms,
                                          0.0);
 }
@@ -5125,6 +5135,10 @@ FastPlanResult FastTrajectoryOptimizer::plan(
     const MotionTask& task, const RobotState& state,
     const MotionConstraintPolicy& policy, const TrajectoryCostWeights& weights,
     double deadline_ms) const {
+  if (task.right_target) {
+    return plan_dual_arm_point(kin_, guards_, collision_, task, state, policy,
+                               deadline_ms);
+  }
   if (task.stages.size() == 1 &&
       task.stages.front().geometry == TaskGeometry::Waypoint) {
     const auto start = std::chrono::steady_clock::now();

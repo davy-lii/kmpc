@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -97,6 +98,9 @@ struct TrajectoryPackage {
   TrajectoryCertificateSummary certificate;
   std::string planner = "unified_multistage_v2";
   std::string quality_report;
+  // Paired endpoint goals for measured arrival. Single-arm packages omit both.
+  std::optional<TaskStage> left_target;
+  std::optional<TaskStage> right_target;
 };
 
 struct AdmitDecision {

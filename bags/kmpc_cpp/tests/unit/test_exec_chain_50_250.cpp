@@ -174,6 +174,53 @@ TEST(ExecChain50250, SupervisorRejectsCommandAsMeasProxy) {
   EXPECT_STREQ(dec.reason, "safety_no_real_meas");
 }
 
+TEST(ExecChain50250, PairedArrivalRequiresBothTargetsAndCollisionCoverage) {
+  const auto config = kmpc::Config::load(
+      cfg("joint_limits.yaml"), cfg("kmpc_params.yaml"));
+  const kmpc::Kinematics kin(std::string(KMPC_URDF_DIR) +
+                             "/Light-duty wheeled robot.urdf");
+  const kmpc::Vec18 q = home_q();
+  const kmpc::WholeBodyGuards guards(config.params, q[kmpc::kIdxYaw]);
+  kmpc::SafetySupervisor sup(kin, &guards, kmpc::policy_from_config(config));
+  sup.seed(q);
+  auto package = make_hold_package(q, 17);
+  kmpc::SafetySupervisorInput in;
+  in.q_cmd = in.q_plan = in.q_meas = q;
+  in.has_meas = true;
+  in.now_s = in.cmd_timestamp_s = in.meas_timestamp_s = 1.0;
+  in.package = &package;
+  in.expected_generation = package.generation;
+  in.claim_arrived = true;
+  EXPECT_TRUE(sup.check(in, false).arrived);
+
+  package.left_target.emplace();
+  package.right_target.emplace();
+  package.left_target->position = kin.fk_pos(q, kmpc::kEeFrameLeft);
+  package.right_target->position = kin.fk_pos(q, kmpc::kEeFrameRight);
+  auto decision = sup.check(in, false);
+  ASSERT_FALSE(decision.accept);
+  EXPECT_STREQ(decision.reason, "safety_missing_paired_coverage");
+
+  sup.configure_paired_collision(config.collision);
+  decision = sup.check(in, false);
+  ASSERT_TRUE(decision.accept) << decision.reason;
+  EXPECT_TRUE(decision.arrived);
+
+  package.right_target->position.x() += 2.0 * package.right_target->position_tol_m;
+  decision = sup.check(in, false);
+  EXPECT_FALSE(decision.accept);
+  EXPECT_FALSE(decision.arrived);
+  EXPECT_STREQ(decision.reason, "safety_paired_target_not_reached");
+
+  auto obstructed = config.collision;
+  obstructed.d_stop = 10.0;
+  sup.configure_paired_collision(obstructed);
+  decision = sup.check(in, false);
+  EXPECT_FALSE(decision.accept);
+  EXPECT_FALSE(decision.arrived);
+  EXPECT_STREQ(decision.reason, "safety_cross_arm_clearance");
+}
+
 TEST(ExecChain50250, StepUsesInternalLastSendNotCallerPrev) {
   const auto config = kmpc::Config::load(
       cfg("joint_limits.yaml"), cfg("kmpc_params.yaml"));

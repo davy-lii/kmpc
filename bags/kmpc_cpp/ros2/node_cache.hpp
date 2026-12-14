@@ -31,6 +31,12 @@ struct CartesianTarget {
 
 };
 
+struct CartesianRequest {
+  std::optional<CartesianTarget> left;
+  std::optional<CartesianTarget> right;
+  std::optional<MotionTask> paired;
+};
+
 // MotionSequence stage payload without ROS types (conversion stays in kmpc_node).
 using StageTarget = TaskStage;
 static constexpr std::size_t kMaxMotionStages = 3;
@@ -96,6 +102,9 @@ class TaskReceiver {
       return;
     }
     std::lock_guard<std::mutex> lock(mu_);
+    if (mode_ != mode) {
+      retire_pair_unlocked();
+    }
     mode_ = std::string(mode);
   }
 
@@ -106,6 +115,7 @@ class TaskReceiver {
 
   void on_target_left(const CartesianTarget& t) {
     std::lock_guard<std::mutex> lock(mu_);
+    retire_pair_unlocked();
     CartesianTarget next=t;
     next.generation=left_?left_->generation:++generation_;
     next.cascade=left_?left_->cascade:std::nullopt;
@@ -115,6 +125,7 @@ class TaskReceiver {
 
   void on_target_right(const CartesianTarget& t) {
     std::lock_guard<std::mutex> lock(mu_);
+    retire_pair_unlocked();
     CartesianTarget next=t;
     next.generation=right_?right_->generation:++generation_;
     next.cascade=right_?right_->cascade:std::nullopt;
@@ -131,7 +142,7 @@ class TaskReceiver {
         !t.cascade->quat_xyzw.allFinite() || t.cascade->quat_xyzw.norm()<1e-6)) return false;
     std::lock_guard<std::mutex> lock(mu_);
     auto& current=left?left_:right_;
-    if (current && current->generation==t.generation) {
+    if (!has_pair_unlocked() && current && current->generation==t.generation) {
       current->xyz=t.xyz; current->quat_xyzw=t.quat_xyzw;
       if (motion_ && motion_->generation == t.generation && !motion_->stages.empty()) {
         motion_->stages[0].position = t.xyz;
@@ -140,6 +151,7 @@ class TaskReceiver {
       return true; // Same segment drift cannot replace its cascade or rearm.
     }
     if (t.generation<=generation_) return false;
+    retire_pair_unlocked();
     generation_=t.generation;
     mode_=std::string(kModeSingleEe);
     if(left) { left_=t; right_.reset(); } else { right_=t; left_.reset(); }
@@ -153,7 +165,7 @@ class TaskReceiver {
 
   // Atomic generation replace for typed MotionSequence (1..3 stages). Rejects >3.
   bool on_motion_sequence(const MotionTask& task) {
-    if (!task.generation || task.stages.empty() ||
+    if (task.right_target || !task.generation || task.stages.empty() ||
         task.stages.size() > kMaxMotionStages) {
       return false;
     }
@@ -177,6 +189,7 @@ class TaskReceiver {
     if (task.generation <= generation_) {
       return false;
     }
+    retire_pair_unlocked();
     generation_ = task.generation;
     mode_ = std::string(kModeSingleEe);
     MotionTask next = task;
@@ -194,6 +207,44 @@ class TaskReceiver {
     saw_cartesian_ = true;
     waist_locked_hint_ = task.waist_locked;
     return true;
+  }
+
+  bool on_paired_goal(const MotionTask& task) {
+    if (!task.left || !task.generation || task.frame != kBaseFrame ||
+        task.stages.size() != 1 || !task.right_target) {
+      return false;
+    }
+    const auto& left_stage = task.stages.front();
+    const auto& right_stage = *task.right_target;
+    if (!valid_paired_stage(left_stage) || !valid_paired_stage(right_stage) ||
+        left_stage.stage_id != right_stage.stage_id) {
+      return false;
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    if (task.generation <= generation_) {
+      return false;
+    }
+    generation_ = task.generation;
+    mode_ = std::string(kModeSingleEe);
+    motion_ = task;
+    left_ = cartesian_from_stages(task);
+    right_ = *left_;
+    right_->xyz = right_stage.position;
+    right_->quat_xyzw = right_stage.quat;
+    saw_cartesian_ = true;
+    waist_locked_hint_ = false;
+    return true;
+  }
+
+  CartesianRequest cartesian_request() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return {left_, right_, has_pair_unlocked() ? motion_ : std::nullopt};
+  }
+
+  std::optional<uint64_t> paired_generation() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return has_pair_unlocked() ? std::optional<uint64_t>(motion_->generation)
+                               : std::nullopt;
   }
 
   std::optional<MotionTask> motion_task() const {
@@ -214,6 +265,7 @@ class TaskReceiver {
     std::lock_guard<std::mutex> lock(mu_);
     auto& target=left?left_:right_;
     if(!target || target->generation!=generation) return false;
+    if (retire_pair_unlocked()) return true;
     target.reset();
     if (motion_ && motion_->generation == generation && motion_->left == left) {
       motion_.reset();
@@ -224,6 +276,7 @@ class TaskReceiver {
 
   void clear_cartesian() {
     std::lock_guard<std::mutex> lock(mu_);
+    retire_pair_unlocked();
     left_.reset();
     right_.reset();
     motion_.reset();
@@ -242,6 +295,9 @@ class TaskReceiver {
   // (alarm resume must not permanently reject the enable-time goal).
   void drop_cartesian_up_to(uint64_t gen) {
     std::lock_guard<std::mutex> lock(mu_);
+    if (has_pair_unlocked() && motion_->generation <= gen) {
+      retire_pair_unlocked();
+    }
     if (left_ && left_->generation <= gen) {
       left_.reset();
     }
@@ -259,6 +315,7 @@ class TaskReceiver {
 
   void clear_left() {
     std::lock_guard<std::mutex> lock(mu_);
+    if (retire_pair_unlocked()) return;
     left_.reset();
     if (motion_ && motion_->left) {
       motion_.reset();
@@ -270,6 +327,7 @@ class TaskReceiver {
 
   void clear_right() {
     std::lock_guard<std::mutex> lock(mu_);
+    if (retire_pair_unlocked()) return;
     right_.reset();
     if (motion_ && !motion_->left) {
       motion_.reset();
@@ -313,6 +371,32 @@ class TaskReceiver {
   }
 
  private:
+  static bool valid_paired_stage(const TaskStage& stage) {
+    return stage.geometry == TaskGeometry::Ptp &&
+           stage.stop == StageStop::StopRequired &&
+           !stage.wait_for_external_ack &&
+           stage.position.allFinite() && stage.quat.allFinite() &&
+           (!stage.has_orientation ||
+            (std::isfinite(stage.quat.norm()) && stage.quat.norm() > 1e-6)) &&
+           std::isfinite(stage.position_tol_m) && stage.position_tol_m > 0.0 &&
+           std::isfinite(stage.orientation_tol_rad) &&
+           stage.orientation_tol_rad > 0.0;
+  }
+
+  bool has_pair_unlocked() const {
+    return motion_ && motion_->right_target.has_value();
+  }
+
+  bool retire_pair_unlocked() {
+    if (!has_pair_unlocked()) return false;
+    motion_.reset();
+    left_.reset();
+    right_.reset();
+    saw_cartesian_ = false;
+    waist_locked_hint_ = false;
+    return true;
+  }
+
   static CartesianTarget cartesian_from_stages(const MotionTask& task) {
     CartesianTarget cart;
     cart.generation = task.generation;

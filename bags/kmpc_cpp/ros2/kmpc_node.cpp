@@ -29,6 +29,7 @@
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <array>
 #include <kmpc_msgs/msg/motion_sequence.hpp>
+#include <kmpc_msgs/msg/paired_motion_goal.hpp>
 #include <kmpc_msgs/msg/motion_stage.hpp>
 #include <kmpc_msgs/msg/stage_ack.hpp>
 #include "kmpc/collision_send_gate.hpp"
@@ -213,6 +214,61 @@ std::optional<kmpc::MotionTask> motion_task_from_sequence(
   return task;
 }
 
+constexpr char kPairedMotionGoalTopic[] = "/kmpc/paired_motion_goal";
+
+kmpc::TaskStage paired_stage_from_message(const kmpc_msgs::msg::MotionStage& msg) {
+  kmpc::TaskStage stage;
+  // An unrecognized or non-PTP geometry fails the paired receiver check.
+  stage.geometry = geometry_from_msg(msg.geometry).value_or(kmpc::TaskGeometry::Waypoint);
+  stage.position = kmpc::Vec3(msg.target.position.x, msg.target.position.y,
+                             msg.target.position.z);
+  stage.quat = kmpc::Vec4(msg.target.orientation.x, msg.target.orientation.y,
+                         msg.target.orientation.z, msg.target.orientation.w);
+  stage.has_orientation = msg.constrain_orientation;
+  const double norm = stage.quat.norm();
+  if (stage.quat.allFinite() && std::isfinite(norm)) {
+    if (!stage.has_orientation) {
+      stage.quat = kmpc::Vec4(0.0, 0.0, 0.0, 1.0);
+    } else if (norm > 1e-6) {
+      stage.quat /= norm;
+    }
+  }
+  stage.position_tol_m = msg.position_tol_m;
+  stage.orientation_tol_rad = msg.orientation_tol_rad;
+  stage.stop = kmpc::StageStop::StopRequired;
+  stage.wait_for_external_ack = msg.wait_for_external_ack;
+  stage.stage_id = msg.stage_id;
+  return stage;
+}
+
+kmpc::MotionTask motion_task_from_pair(const kmpc_msgs::msg::PairedMotionGoal& msg) {
+  kmpc::MotionTask task;
+  task.generation = msg.generation;
+  task.left = true;
+  task.waist_locked = msg.waist_locked;
+  task.frame = msg.header.frame_id;
+  task.stages = {paired_stage_from_message(msg.left)};
+  task.right_target = paired_stage_from_message(msg.right);
+  return task;
+}
+
+bool same_stage(const kmpc::TaskStage& a, const kmpc::TaskStage& b) {
+  return a.geometry == b.geometry && a.stage_id == b.stage_id &&
+         a.has_orientation == b.has_orientation && a.stop == b.stop &&
+         a.wait_for_external_ack == b.wait_for_external_ack &&
+         a.position == b.position && a.quat == b.quat &&
+         a.position_tol_m == b.position_tol_m &&
+         a.orientation_tol_rad == b.orientation_tol_rad;
+}
+
+bool paired_package_matches_task(const kmpc::TrajectoryPackage& package,
+                                 const kmpc::MotionTask& task) {
+  if (!task.right_target) return !package.left_target && !package.right_target;
+  return task.stages.size() == 1 && package.left_target && package.right_target &&
+         same_stage(*package.left_target, task.stages.front()) &&
+         same_stage(*package.right_target, *task.right_target);
+}
+
 std::optional<kmpc::Vec18> q_from_joint_state(
     const sensor_msgs::msg::JointState& msg) {
   if (msg.position.empty()) {
@@ -318,6 +374,7 @@ class KmpcNode : public rclcpp::Node {
         *kin_, &tracker_->guards(), motion_policy);
     safety_supervisor_ = std::make_unique<kmpc::SafetySupervisor>(
         *stream_kin_, stream_guards_.get(), motion_policy);
+    safety_supervisor_->configure_paired_collision(cfg_.collision);
     safety_supervisor_->reset_session();
 
     {
@@ -529,7 +586,11 @@ class KmpcNode : public rclcpp::Node {
         str_or("mode_topic", "/kmpc/mode"), 10,
         [this](std_msgs::msg::String::ConstSharedPtr msg) {
           if(!kmpc::is_valid_mode(msg->data)) return;
-          if(task_->mode()!=msg->data) { task_->clear_cartesian(); tracker_->reset(); }
+          if(task_->mode()!=msg->data) {
+            clear_active_paired_task();
+            task_->clear_cartesian();
+            tracker_->reset();
+          }
           task_->on_mode(msg->data);
         });
     q_target_sub_ = create_subscription<sensor_msgs::msg::JointState>(
@@ -546,6 +607,7 @@ class KmpcNode : public rclcpp::Node {
     left_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
         str_or("target_left_topic", "/kmpc/target_left"), 10,
         [this](geometry_msgs::msg::PoseStamped::ConstSharedPtr msg) {
+          clear_active_paired_task();
           task_->on_target_left(from_pose(*msg));
           RCLCPP_INFO(
               get_logger(), "kmpc target_left recv xyz[%.4f,%.4f,%.4f]",
@@ -559,6 +621,7 @@ class KmpcNode : public rclcpp::Node {
     right_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
         str_or("target_right_topic", "/kmpc/target_right"), 10,
         [this](geometry_msgs::msg::PoseStamped::ConstSharedPtr msg) {
+          clear_active_paired_task();
           task_->on_target_right(from_pose(*msg));
           RCLCPP_INFO(
               get_logger(), "kmpc target_right recv xyz[%.4f,%.4f,%.4f]",
@@ -698,6 +761,29 @@ class KmpcNode : public rclcpp::Node {
             v2_request_plan_ = true;
           }
         });
+    paired_motion_goal_sub_ =
+        create_subscription<kmpc_msgs::msg::PairedMotionGoal>(
+            kPairedMotionGoalTopic, 10,
+            [this](kmpc_msgs::msg::PairedMotionGoal::ConstSharedPtr msg) {
+              if (!use_v2_chain_ || !planner_worker_) {
+                RCLCPP_WARN(get_logger(), "paired goal requires the v2 planner");
+                return;
+              }
+              const auto goal = motion_task_from_pair(*msg);
+              if (!task_->on_paired_goal(goal)) {
+                RCLCPP_WARN(get_logger(), "stale/invalid paired goal rejected gen=%llu",
+                            static_cast<unsigned long long>(goal.generation));
+                return;
+              }
+              RCLCPP_INFO(get_logger(), "kmpc v2 paired goal queued gen=%llu",
+                          static_cast<unsigned long long>(goal.generation));
+              tracker_->clear_arrived();
+              v2_task_cleared_ = false;
+              v2_reported_arrived_ = false;
+              v2_status_generation_ = goal.generation;
+              v2_request_plan_ = true;
+              publish_arrived(false);
+            });
     clear_sub_ = create_subscription<std_msgs::msg::Empty>(
         str_or("clear_targets_topic", "/kmpc/clear_targets"), 10,
         [this](std_msgs::msg::Empty::ConstSharedPtr) {
@@ -732,6 +818,7 @@ class KmpcNode : public rclcpp::Node {
     clear_left_sub_ = create_subscription<std_msgs::msg::Empty>(
         "/kmpc/clear_left", 10,
         [this](std_msgs::msg::Empty::ConstSharedPtr) {
+          if (clear_active_paired_task()) return;
           const bool active=task_->target(true).has_value();
           task_->clear_left();
           if(active) {
@@ -753,6 +840,7 @@ class KmpcNode : public rclcpp::Node {
     clear_right_sub_ = create_subscription<std_msgs::msg::Empty>(
         "/kmpc/clear_right", 10,
         [this](std_msgs::msg::Empty::ConstSharedPtr) {
+          if (clear_active_paired_task()) return;
           const bool active=task_->target(false).has_value();
           task_->clear_right();
           if(active) {
@@ -781,6 +869,7 @@ class KmpcNode : public rclcpp::Node {
         str_or("tracking_state_topic", "/kmpc/tracking_state"), 10,
         [this](std_msgs::msg::String::ConstSharedPtr msg) {
           if(msg->data=="CALIBRATING" || msg->data=="calibrating") {
+            clear_active_paired_task();
             task_->clear_cartesian(); tracker_->reset();
           }
           planner_rx_->on_tracking_state(msg->data);
@@ -1026,6 +1115,11 @@ class KmpcNode : public rclcpp::Node {
     stream_enter_hold(q_hold);
     stream_v2_ = false;
     publish_v2_slot_inactive();
+  }
+
+  bool clear_active_paired_task() {
+    const auto generation = task_->paired_generation();
+    return generation && v2_clear_matched_segment(true, *generation);
   }
 
   // Upstream PoseArray clear: same generation only; keeps status gen until replaced.
@@ -1970,9 +2064,9 @@ class KmpcNode : public rclcpp::Node {
     tracker_->set_line_pace(line_scale, interp_accel_s_);
     tracker_->set_line_jerk_s(interp_jerk_s_);
 
-    const auto targets=task_->targets();
-    const auto& left=targets.first;
-    const auto& right=targets.second;
+    auto request = task_->cartesian_request();
+    const auto& left = request.left;
+    const auto& right = request.right;
     const kmpc::Vec3* xyz_l = left ? &left->xyz : nullptr;
     const kmpc::Vec3* xyz_r = right ? &right->xyz : nullptr;
     const kmpc::Vec4* quat_l = left ? &left->quat_xyzw : nullptr;
@@ -2048,11 +2142,20 @@ class KmpcNode : public rclcpp::Node {
 
     kmpc::Vec18 line_solve_from=q0;
     const bool single_line=!calibrating && bool(left)!=bool(right);
+    const bool paired = request.paired.has_value();
+    if (paired && (calibrating || !use_v2_chain_ || !planner_worker_ ||
+                   !left || !right || invalid_frame ||
+                   left->generation != request.paired->generation ||
+                   right->generation != request.paired->generation)) {
+      clear_active_paired_task();
+      publish_cmd(q0, kmpc::Vec18::Zero(), 0.0, true);
+      return;
+    }
 
     // V2_CHAIN production: MotionTask → PlannerWorker → TrajectoryPackage →
     // TrajectoryFollower (50 Hz) → SafetySupervisor (250 Hz). No std::async
     // prepare_line, no line_path_qp posture reshape, no direction_envelope gate.
-    if (single_line && use_v2_chain_ && planner_worker_) {
+    if ((single_line || paired) && use_v2_chain_ && planner_worker_) {
       const auto& target = left ? *left : *right;
       const bool is_left = bool(left);
       if (invalid_frame) {
@@ -2072,13 +2175,13 @@ class KmpcNode : public rclcpp::Node {
         }
         q0 = interpolator_.q_ref();
       }
-      auto mt_opt = task_->motion_task();
+      auto mt_opt = paired ? std::move(request.paired) : task_->motion_task();
       kmpc::MotionTask mt = mt_opt && mt_opt->generation == target.generation
                                ? std::move(*mt_opt)
                                : kmpc::ros2io::motion_task_from_cartesian(
                                      is_left, target, legacy_prep_geometry_,
                                      legacy_tip_geometry_);
-      mt.waist_locked = result.command.waist_locked;
+      mt.waist_locked = (paired && mt.waist_locked) || result.command.waist_locked;
       mt.frame = is_left ? std::string(kmpc::kEeFrameLeft)
                          : std::string(kmpc::kEeFrameRight);
       mt.q = q0;
@@ -2231,12 +2334,18 @@ class KmpcNode : public rclcpp::Node {
         kmpc::FastPlanResult plan;
         if (planner_worker_->try_take(plan)) {
           const uint64_t plan_digest = plan.task_digest;
-          const bool package_fields_ok = kmpc::v2_worker_package_fields_ok(
-              plan, mt.generation);
+          const bool target_fields_ok = paired_package_matches_task(plan.package, mt);
+          const bool package_fields_ok =
+              kmpc::v2_worker_package_fields_ok(plan, mt.generation) &&
+              target_fields_ok;
           const auto take = v2_gate_.on_worker_result(
               req_id, plan.generation, plan_digest, plan.submit_seq, plan.ok,
               package_fields_ok);
           if (!take.adopt) {
+            if (plan.ok && !target_fields_ok) {
+              RCLCPP_ERROR(get_logger(), "kmpc v2 package targets do not match gen=%llu",
+                           static_cast<unsigned long long>(mt.generation));
+            }
             const std::string identity_detail =
                 kmpc::v2_worker_identity_reject_detail(
                     plan, req_id, v2_gate_.submitted_seq(), package_fields_ok);
@@ -4024,6 +4133,7 @@ class KmpcNode : public rclcpp::Node {
   bool v2_adopt_waiting_ = false;
   rclcpp::Subscription<geometry_msgs::msg::PoseArray>::SharedPtr left_segment_sub_,right_segment_sub_;
   rclcpp::Subscription<kmpc_msgs::msg::MotionSequence>::SharedPtr motion_sequence_sub_;
+  rclcpp::Subscription<kmpc_msgs::msg::PairedMotionGoal>::SharedPtr paired_motion_goal_sub_;
   rclcpp::Subscription<kmpc_msgs::msg::StageAck>::SharedPtr stage_ack_sub_;
   kmpc::Config cfg_;
   std::unique_ptr<kmpc::Kinematics> kin_;

@@ -65,6 +65,90 @@ TEST(LineSegment, DelayedClearCannotEraseTheNextSegment) {
   EXPECT_FALSE(rx.on_segment(true,t));
 }
 
+namespace {
+MotionTask paired_goal(uint64_t generation) {
+  MotionTask task;
+  task.generation = generation;
+  task.frame = kBaseFrame;
+  TaskStage left;
+  left.geometry = TaskGeometry::Ptp;
+  left.stop = StageStop::StopRequired;
+  left.position = Vec3(0.4, 0.3, 0.7);
+  task.stages = {left};
+  task.right_target = left;
+  task.right_target->position.y() = -0.3;
+  return task;
+}
+}  // namespace
+
+TEST(PairedGoalReceiver, InstallsBothTargetsAndClearsThemAsOneGeneration) {
+  TaskReceiver receiver;
+  const auto task = paired_goal(100);
+  ASSERT_TRUE(receiver.on_paired_goal(task));
+  const auto request = receiver.cartesian_request();
+  ASSERT_TRUE(request.paired);
+  ASSERT_TRUE(request.left);
+  ASSERT_TRUE(request.right);
+  EXPECT_EQ(request.left->generation, task.generation);
+  EXPECT_EQ(request.right->generation, task.generation);
+  EXPECT_EQ(request.left->xyz, task.stages.front().position);
+  EXPECT_EQ(request.right->xyz, task.right_target->position);
+  EXPECT_FALSE(receiver.clear_segment(false, 99));
+  EXPECT_TRUE(receiver.paired_generation());
+  EXPECT_TRUE(receiver.clear_segment(false, 100));
+  EXPECT_FALSE(receiver.target(true));
+  EXPECT_FALSE(receiver.target(false));
+  EXPECT_FALSE(receiver.paired_generation());
+  EXPECT_FALSE(receiver.on_paired_goal(task));
+}
+
+TEST(PairedGoalReceiver, MalformedOrSameGenerationSingleGoalCannotChangePair) {
+  TaskReceiver receiver;
+  const auto task = paired_goal(100);
+  ASSERT_TRUE(receiver.on_paired_goal(task));
+  auto malformed = paired_goal(101);
+  malformed.right_target->wait_for_external_ack = true;
+  EXPECT_FALSE(receiver.on_paired_goal(malformed));
+  malformed.right_target->wait_for_external_ack = false;
+  malformed.right_target->geometry = TaskGeometry::Lin;
+  EXPECT_FALSE(receiver.on_paired_goal(malformed));
+  malformed.right_target->geometry = TaskGeometry::Ptp;
+  malformed.right_target->position_tol_m = std::numeric_limits<double>::infinity();
+  EXPECT_FALSE(receiver.on_paired_goal(malformed));
+  CartesianTarget single;
+  single.generation = task.generation;
+  EXPECT_FALSE(receiver.on_segment(false, single));
+  EXPECT_EQ(receiver.paired_generation(), task.generation);
+  ASSERT_TRUE(receiver.target(false));
+  EXPECT_EQ(receiver.target(false)->xyz, task.right_target->position);
+}
+
+TEST(PairedGoalReceiver, NewSingleRequestsKeepTheirOwnModeAndLegacySemantics) {
+  TaskReceiver receiver;
+  ASSERT_TRUE(receiver.on_paired_goal(paired_goal(100)));
+  CartesianTarget stamped;
+  stamped.generation = 101;
+  ASSERT_TRUE(receiver.on_segment(false, stamped));
+  EXPECT_FALSE(receiver.paired_generation());
+  EXPECT_FALSE(receiver.target(true));
+  EXPECT_TRUE(receiver.target(false));
+  ASSERT_TRUE(receiver.on_paired_goal(paired_goal(102)));
+  receiver.on_target_left(CartesianTarget{});
+  EXPECT_FALSE(receiver.paired_generation());
+  EXPECT_FALSE(receiver.target(false));
+  EXPECT_TRUE(receiver.target(true));
+  receiver.on_target_right(CartesianTarget{});
+  EXPECT_FALSE(receiver.cartesian_request().paired);
+  EXPECT_TRUE(receiver.target(true));
+  EXPECT_TRUE(receiver.target(false));
+
+  ASSERT_TRUE(receiver.on_paired_goal(paired_goal(105)));
+  receiver.on_mode(kModeHold);
+  EXPECT_FALSE(receiver.paired_generation());
+  EXPECT_FALSE(receiver.target(true));
+  EXPECT_FALSE(receiver.target(false));
+}
+
 #include "line_stream.hpp"
 TEST(LineStreamCommit, ReversalUsesReferenceAtCommitAndKeepsChord) {
   Vec18 snapshot=Vec18::Zero(),from=snapshot,planned=snapshot,cap=Vec18::Constant(.0132);

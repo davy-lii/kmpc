@@ -6,6 +6,7 @@
 
 #include "kmpc/constraint_policy.hpp"
 #include "kmpc/tracker_math.hpp"
+#include "kmpc/trajectory_validator.hpp"
 
 namespace kmpc {
 namespace {
@@ -29,6 +30,14 @@ SafetySupervisor::SafetySupervisor(const Kinematics& kin,
                                    const WholeBodyGuards* guards,
                                    MotionConstraintPolicy policy)
     : kin_(kin), guards_(guards), policy_(std::move(policy)) {}
+
+void SafetySupervisor::configure_paired_collision(const CollisionSpec& spec) {
+  const auto paired = dual_arm_collision_spec(spec);
+  paired_collision_.reset();
+  if (paired.enable) {
+    paired_collision_.emplace(kin_, paired);
+  }
+}
 
 void SafetySupervisor::seed(const Vec18& q_safe) {
   last_safe_ = q_safe;
@@ -212,6 +221,22 @@ SafetyDecision SafetySupervisor::check(const SafetySupervisorInput& in,
     if ((p_meas - p_plan).norm() > track_err_m_ + 1e-9) {
       return reject("safety_track_err");
     }
+    if (in.package->right_target || in.package->left_target) {
+      if (!in.package->right_target || !in.package->left_target || !paired_collision_) {
+        return reject("safety_missing_paired_coverage");
+      }
+      const Vec3 right_plan = kin_.fk_pos(in.q_plan, kEeFrameRight);
+      if ((kin_.fk_pos(in.q_cmd, kEeFrameRight) - right_plan).norm() > tcp_tube_m_ + 1e-9) {
+        return reject("safety_right_tcp_tube");
+      }
+      if ((kin_.fk_pos(in.q_meas, kEeFrameRight) - right_plan).norm() > track_err_m_ + 1e-9) {
+        return reject("safety_right_track_err");
+      }
+      if (paired_collision_->measure_clearance(in.q_meas, in.dt).inside_stop ||
+          paired_collision_->measure_clearance(in.q_cmd, in.dt).inside_stop) {
+        return reject("safety_cross_arm_clearance");
+      }
+    }
   }
 
   // Optional follow hint: only when caller marks has_follow.
@@ -237,6 +262,10 @@ SafetyDecision SafetySupervisor::check(const SafetySupervisorInput& in,
         (in.q_cmd - q_end).cwiseAbs().maxCoeff() < 0.02;
     if (!near) {
       return reject("safety_fake_arrived");
+    }
+    if (in.package->right_target &&
+        !paired_targets_reached(*in.package, kin_, in.q_meas)) {
+      return reject("safety_paired_target_not_reached");
     }
     out.arrived = true;
   }

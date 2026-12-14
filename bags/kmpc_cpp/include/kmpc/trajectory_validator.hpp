@@ -55,6 +55,11 @@ struct TrajectoryCertificate {
   double self_collision_min_gap_m = 1.0e9;
 };
 
+// Paired motion can only claim a shared stop when both measured flange poses
+// satisfy the original endpoint tolerances.
+bool paired_targets_reached(const TrajectoryPackage& package,
+                            const Kinematics& kin, const Vec18& measured_q);
+
 // guards == nullptr is not a pass. CoM is then "not checked", not "inside".
 TrajectoryCertificate validate_discrete_trajectory(
     const MotionTask& task, const JointCurve& samples,
